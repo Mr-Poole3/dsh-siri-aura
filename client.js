@@ -929,9 +929,31 @@ window.__ModuleLoader__.load({
         return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
       }
 
+      // Singularity-free cloud color: blends a smooth 2D cardinal field in the interior
+      // into the exact perimeter marquee spectrum toward the window edges, eliminating the
+      // conic pinwheel pinch at the viewport center.
+      vec3 smoothCloudColor(vec2 centered, float perimNorm, float phaseOffset, float waveShift, float distNorm) {
+        float wobble = 0.06 * sin(waveShift) * smoothstep(0.0, 0.15, distNorm);
+        float basePhase = -uRotPhase + phaseOffset + wobble;
+        vec3 perimCol = themeColor(fract(perimNorm + basePhase));
+
+        vec3 cL = themeColor(fract(0.00 + basePhase));
+        vec3 cT = themeColor(fract(0.25 + basePhase));
+        vec3 cR = themeColor(fract(0.50 + basePhase));
+        vec3 cB = themeColor(fract(0.75 + basePhase));
+
+        float sx = smoothstep(-1.0, 1.0, centered.x);
+        float sy = smoothstep(-1.0, 1.0, centered.y);
+        vec3 interiorCol = 0.5 * (mix(cL, cR, sx) + mix(cT, cB, sy));
+
+        float rCenter = length(centered);
+        float edgeMix = smoothstep(0.18, 0.96, rCenter);
+        return mix(interiorCol, perimCol, edgeMix);
+      }
+
       // Full-area luminous colored aura cloud expanding from origin across the entire screen,
       // then gently dissolving from the interior once fully expanded (and reversing cleanly on retract).
-      vec4 computeAuraCloud(vec2 p, vec2 origin, float prog, float maxD, float perimNorm) {
+      vec4 computeAuraCloud(vec2 p, vec2 centered, vec2 origin, float prog, float maxD, float perimNorm) {
         if (prog <= 0.001 || prog >= 0.999) return vec4(0.0);
 
         // Phase A (0 -> 0.72): cloud expands to fill the entire UI up to the farthest corner
@@ -973,13 +995,14 @@ window.__ModuleLoader__.load({
         float originBloom = exp(-dist * dist / (68.0 * 68.0)) * originEnv;
 
         // Color aligns seamlessly with the perimeter marquee (rainbow or chosen solid color)
-        float spatialT = fract(perimNorm - uRotPhase + 0.06 * sin(ang * 2.0 + distNorm * 2.4));
-        vec3 baseCol = themeColor(spatialT);
+        // without a conic singularity at the viewport center.
+        float waveShift = ang * 2.0 + distNorm * 2.4;
+        vec3 baseCol = smoothCloudColor(centered, perimNorm, 0.0, waveShift, distNorm);
 
         // Subtle warm-cool chromatic tint near the outer cloud mist in rainbow mode only
         vec3 frontCol = uColorMode > 0.5
           ? mix(baseCol, vec3(1.0), mix(0.10, 0.24, uIsDark))
-          : themeColor(fract(spatialT + 0.08));
+          : smoothCloudColor(centered, perimNorm, 0.08, waveShift, distNorm);
 
         // Calibrated opacity: clearly colorful luminous fill across the entire expanding area while keeping text legible
         float fillGain = mix(0.20, 0.24, uIsDark);
@@ -1099,15 +1122,15 @@ window.__ModuleLoader__.load({
         }        vec3 voiceRgb = edgeColor * (0.86 + voiceBand * 0.35);
 
         // Interior luminous aura cloud (fills entire expanding region, dissolves cleanly after full expansion)
-        vec4 auraCloud = computeAuraCloud(p, uOrigin, uProgress, uMaxDist, perimNorm);
+        vec4 auraCloud = computeAuraCloud(p, centered, uOrigin, uProgress, uMaxDist, perimNorm);
 
         if (uPulse0.w > 0.0) {
-          vec4 p0 = computeAuraCloud(p, uPulse0.xy, uPulse0.z, uPulse0.w, perimNorm);
+          vec4 p0 = computeAuraCloud(p, centered, uPulse0.xy, uPulse0.z, uPulse0.w, perimNorm);
           auraCloud.rgb = mix(auraCloud.rgb, p0.rgb, clamp(p0.a / max(auraCloud.a + p0.a, 0.001), 0.0, 1.0));
           auraCloud.a = clamp(auraCloud.a + p0.a * (1.0 - auraCloud.a * 0.5), 0.0, 0.66);
         }
         if (uPulse1.w > 0.0) {
-          vec4 p1 = computeAuraCloud(p, uPulse1.xy, uPulse1.z, uPulse1.w, perimNorm);
+          vec4 p1 = computeAuraCloud(p, centered, uPulse1.xy, uPulse1.z, uPulse1.w, perimNorm);
           auraCloud.rgb = mix(auraCloud.rgb, p1.rgb, clamp(p1.a / max(auraCloud.a + p1.a, 0.001), 0.0, 1.0));
           auraCloud.a = clamp(auraCloud.a + p1.a * (1.0 - auraCloud.a * 0.5), 0.0, 0.66);
         }
@@ -1926,7 +1949,6 @@ window.__ModuleLoader__.load({
         this.prevMainSessionId = null;
         this.optimisticUntil = 0;
         this.optimisticSessionId = null;
-        this.sendClickLatchUntil = 0;
 
 
         this.voicePhase = 'idle';
@@ -2036,17 +2058,18 @@ window.__ModuleLoader__.load({
         return true;
       }
 
-      triggerShockwave(kind, explicitPoint, fromClick) {
+      triggerShockwave(kind, explicitPoint) {
         if (kind === 'send' && !this.settings.triggerOnSend) return;
         if (kind === 'voice' && !this.settings.triggerOnVoice) return;
+        if (this.active && this.originKind !== 'demo') return;
 
         const now = performance.now();
+        this.demoUntil = 0;
         const pt = explicitPoint ? { x: explicitPoint.x, y: explicitPoint.y } : this.resolveAnchor(kind);
         if (kind === 'send') {
           this.lastSendAnchor = { ...pt };
           this.optimisticUntil = now + OPTIMISTIC_WINDOW_MS;
           this.optimisticSessionId = this.mainSessionId;
-          if (fromClick) this.sendClickLatchUntil = now + OPTIMISTIC_WINDOW_MS + 600;
         } else {
           this.lastVoiceAnchor = { ...pt };
         }
@@ -2101,7 +2124,6 @@ window.__ModuleLoader__.load({
         if (sessionSwitched) {
           this.optimisticUntil = 0;
           this.optimisticSessionId = null;
-          this.sendClickLatchUntil = 0;
           this.syncVoiceActivityFromDom(true);
           if (this.active) {
             this.active = false;
@@ -2118,21 +2140,20 @@ window.__ModuleLoader__.load({
 
         const isMain = !this.mainSessionId || this.mainSessionId === sessionId;
         if (isMain) {
-          const now = performance.now();
           const enteredSending = next.inputPhase === 'sending' && (!prev || prev.inputPhase !== 'sending');
           const pendingIncreased = Boolean(prev && next.pendingCount > prev.pendingCount);
           const startedRunning = Boolean(prev && !prev.running && next.running && !prev.awaitingFirstTurn);
 
           if (prev && prev.inputPhase === 'sending' && next.inputPhase === 'plain' && !next.running && next.pendingCount === 0 && !next.awaitingFirstTurn) {
             this.optimisticUntil = 0;
-            this.sendClickLatchUntil = 0;
           }
 
-          if (enteredSending || pendingIncreased || startedRunning) {
-            if (now < this.sendClickLatchUntil) {
-              if (pendingIncreased || startedRunning) this.sendClickLatchUntil = 0;
-            } else if (this.settings.triggerOnSend) {
-              this.triggerShockwave('send', null, false);
+          if ((enteredSending || pendingIncreased || startedRunning) && this.settings.triggerOnSend) {
+            // Stay silent whenever the aura/marquee is already active — covers both
+            // multi-stage lifecycle updates of the same send and follow-up messages
+            // queued while a task is already running.
+            if (!this.active || this.originKind === 'demo') {
+              this.triggerShockwave('send', null);
             }
           }
         }
@@ -2207,8 +2228,9 @@ window.__ModuleLoader__.load({
         if (btn === primary) {
           if (isStopIconButton(btn)) return;
           if (!this.settings.triggerOnSend) return;
+          if (this.active && this.originKind !== 'demo') return;
           const rect = btn.getBoundingClientRect();
-          if (isVisibleRect(rect)) this.triggerShockwave('send', rectCenter(rect), true);
+          if (isVisibleRect(rect)) this.triggerShockwave('send', rectCenter(rect));
           return;
         }
 
@@ -2245,7 +2267,7 @@ window.__ModuleLoader__.load({
             // The origin stays where it was, so the eventual retraction returns there.
             return;
           }
-          this.triggerShockwave('voice', null, false);
+          this.triggerShockwave('voice', null);
           return;
         }
         if (prevActive && !nextActive) {

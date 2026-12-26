@@ -1077,28 +1077,26 @@ window.__ModuleLoader__.load({
         borderRgb += mix(edgeColor, vec3(1.0), mix(0.15, 0.42, uIsDark)) * farSpark * 0.52;
         borderAlpha += farSpark * 0.34;
 
-        // Voice feedback: a band that grows INWARD from the left and right edges only,
-        // with a bright frontier that travels outward as the speaker gets louder. It is
-        // the same palette and the same light surface as the marquee, never a second line.
+        // Voice feedback: the existing glow simply reaches FURTHER inward from the left
+        // and right edges as the speaker gets louder. One soft gradient, no ridge, no
+        // secondary line — just the same light breathing deeper into the page.
         float voiceBand = 0.0;
         if (uVoiceMix > 0.001) {
           float sideDist = min(p.x, uRes.x - p.x);
           // keep the band off the top/bottom edges (the brief is sides only)
-          float sideWindow = smoothstep(0.0, uRes.y * 0.14, p.y) * smoothstep(0.0, uRes.y * 0.14, uRes.y - p.y);
+          float sideWindow = smoothstep(0.0, uRes.y * 0.16, p.y) * smoothstep(0.0, uRes.y * 0.16, uRes.y - p.y);
 
-          float reach = uVoiceMix * (8.0 + uVoiceLevel * 118.0) * (0.55 + 0.45 * clamp(uGlowWidth, 0.6, 1.8));
-          float body = exp(-sideDist / max(reach * 0.72, 5.0));
-          float frontier = exp(-pow((sideDist - reach * 0.88) / max(6.0, reach * 0.22), 2.0));
+          // depth of the inward reach follows the (smoothed) speech level
+          float reach = uVoiceMix * (6.0 + uVoiceLevel * 168.0) * (0.6 + 0.4 * clamp(uGlowWidth, 0.6, 1.8));
+          float body = exp(-sideDist / max(reach, 6.0));
 
           float v = clamp(p.y / max(uRes.y, 1.0), 0.0, 1.0);
           float binAt = sampleVoiceBin(v);
-          float ripple = 0.80 + 0.20 * sin(v * 21.0 - uTime * 3.2 + binAt * 2.8);
+          float ripple = 0.93 + 0.07 * sin(v * 17.0 - uTime * 2.6 + binAt * 2.2);
 
-          voiceBand = (body * 0.14 + frontier * 0.60) * ripple * sideWindow * uVoiceMix
-                    * (0.10 + uVoiceLevel * 0.62);
-          voiceBand = clamp(voiceBand, 0.0, 0.40);
-        }
-        vec3 voiceRgb = edgeColor * (0.86 + voiceBand * 0.35);
+          voiceBand = body * ripple * sideWindow * uVoiceMix * (0.14 + uVoiceLevel * 0.52);
+          voiceBand = clamp(voiceBand, 0.0, 0.34);
+        }        vec3 voiceRgb = edgeColor * (0.86 + voiceBand * 0.35);
 
         // Interior luminous aura cloud (fills entire expanding region, dissolves cleanly after full expansion)
         vec4 auraCloud = computeAuraCloud(p, uOrigin, uProgress, uMaxDist, perimNorm);

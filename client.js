@@ -1036,32 +1036,37 @@ window.__ModuleLoader__.load({
           ? (1.0 + 0.06 * sin(uTime * 1.45 + perimAngle * 2.0))
           : 1.0;
 
-        float voiceWaveSample = 0.0;
+        // Speech never draws a second line: it modulates this single halo, so the
+        // edge itself widens, brightens and ripples with the voice as one surface.
+        float voiceAmp = 0.0;
         if (uVoiceMix > 0.001) {
-          float mirrorPos = abs(fract(perimNorm * 2.0 + uTime * 0.16) * 2.0 - 1.0);
-          float binVal = sampleVoiceBin(mirrorPos);
-          float microRipple = 0.5 + 0.5 * sin(perimAngle * 6.0 - uTime * 3.8 + binVal * 3.2);
-          voiceWaveSample = (binVal * 0.72 + uVoiceLevel * 0.28) * (0.65 + 0.35 * microRipple);
+          float mirrorPos = abs(fract(perimNorm * 2.0 + uTime * 0.13) * 2.0 - 1.0);
+          float contour = sampleVoiceBin(mirrorPos);
+          float speech = clamp(contour * 0.52 + uVoiceLevel * 0.48, 0.0, 1.0);
+          float shimmer = 0.5 + 0.5 * sin(perimAngle * 3.0 - uTime * 2.1 + contour * 2.6);
+          voiceAmp = uVoiceMix * speech * (0.74 + 0.26 * shimmer);
         }
 
         // User-controlled border glow width & intensity (uGlowWidth: 0.3 .. 2.4)
         float gw = uGlowWidth;
         float intensityScale = clamp(0.62 + gw * 0.38, 0.55, 1.38);
 
-        float baseHaloWidth = mix(17.5, 20.5, uIsDark) * gw * breathe + edgeCrest * 16.0;
-        float voiceHaloExtra = uVoiceMix * (2.5 + voiceWaveSample * 13.5 * clamp(gw, 0.6, 1.5));
-        float totalHaloWidth = max(4.0, baseHaloWidth + voiceHaloExtra);
+        // One glow, three knobs: reach, rim thickness and brightness all follow the
+        // same speech energy, so louder speech deepens the very same band of light.
+        float voiceReach = 1.0 + voiceAmp * mix(0.4, 0.8, clamp(gw, 0.6, 1.6));
+        float baseHaloWidth = mix(17.5, 20.5, uIsDark) * gw * (breathe + voiceAmp * 0.26) + edgeCrest * 16.0;
+        float totalHaloWidth = max(4.0, baseHaloWidth * voiceReach);
 
-        float rimThickness = max(1.1, (2.4 * (0.55 + gw * 0.45)) + edgeCrest * 2.0);
+        float rimThickness = max(1.1, (2.4 * (0.55 + gw * 0.45)) + edgeCrest * 2.0 + voiceAmp * 1.35);
         float outerRim = exp(-edgeDist / rimThickness);
         float innerHalo = exp(-edgeDist / totalHaloWidth);
 
-        float rimGain = (mix(0.74, 0.78, uIsDark) * intensityScale) + edgeCrest * 0.26 + uVoiceMix * voiceWaveSample * 0.12;
-        float haloGain = (mix(0.22, 0.28, uIsDark) * intensityScale) + edgeCrest * 0.20 + uVoiceMix * voiceWaveSample * 0.11;
+        float rimGain = (mix(0.74, 0.78, uIsDark) * intensityScale) + edgeCrest * 0.26 + voiceAmp * 0.17;
+        float haloGain = (mix(0.22, 0.28, uIsDark) * intensityScale) + edgeCrest * 0.20 + voiceAmp * 0.19;
 
         float borderAlpha = (outerRim * rimGain + innerHalo * haloGain) * edgeReveal * uAmbientFade;
         float rimLift = mix(0.04, 0.18, uIsDark);
-        vec3 borderRgb = edgeColor * (1.0 + edgeCrest * mix(0.16, 0.36, uIsDark) + outerRim * rimLift);
+        vec3 borderRgb = edgeColor * (1.0 + edgeCrest * mix(0.16, 0.36, uIsDark) + outerRim * rimLift + voiceAmp * mix(0.06, 0.16, uIsDark));
 
         // Convergence shimmer at the farthest corner right when full cloud & dual edges meet
         float distFar = length(p - uFarPoint);
@@ -1070,26 +1075,6 @@ window.__ModuleLoader__.load({
         float farSpark = exp(-distFar * distFar / (64.0 * 64.0)) * farEnv * farActive * uAmbientFade;
         borderRgb += mix(edgeColor, vec3(1.0), mix(0.15, 0.42, uIsDark)) * farSpark * 0.52;
         borderAlpha += farSpark * 0.34;
-
-        // Voice mode secondary inner marquee ribbon (extra border loop responding to speech)
-        vec3 voiceRgb = vec3(0.0);
-        float voiceAlpha = 0.0;
-        if (uVoiceMix > 0.001 && edgeReveal > 0.001) {
-          float voiceFlowT = fract(perimNorm + uRotPhase * 0.65 + 0.32);
-          vec3 vCol = themeColor(voiceFlowT);
-
-          float ribbonOffset = (6.5 * clamp(gw, 0.6, 1.6))
-                             + sin(perimAngle * 4.0 + uTime * 2.4) * (1.2 + uVoiceLevel * 2.6)
-                             + voiceWaveSample * 7.5;
-          float ribbonDist = abs(edgeDist - ribbonOffset);
-          float ribbonWidth = 2.4 + voiceWaveSample * 3.8;
-          float ribbonLine = exp(-(ribbonDist * ribbonDist) / (ribbonWidth * ribbonWidth));
-          float ribbonGlow = exp(-max(0.0, edgeDist - 2.0) / (11.0 * clamp(gw, 0.6, 1.6) + voiceWaveSample * 16.0));
-
-          float speakBoost = 0.38 + uVoiceLevel * 0.42 + voiceWaveSample * 0.32;
-          voiceAlpha = (ribbonLine * 0.46 + ribbonGlow * 0.14) * speakBoost * uVoiceMix * edgeReveal * uAmbientFade;
-          voiceRgb = vCol * (1.0 + voiceWaveSample * mix(0.10, 0.24, uIsDark));
-        }
 
         // Interior luminous aura cloud (fills entire expanding region, dissolves cleanly after full expansion)
         vec4 auraCloud = computeAuraCloud(p, uOrigin, uProgress, uMaxDist, perimNorm);
@@ -1105,9 +1090,10 @@ window.__ModuleLoader__.load({
           auraCloud.a = clamp(auraCloud.a + p1.a * (1.0 - auraCloud.a * 0.5), 0.0, 0.66);
         }
 
-        // Premultiplied alpha composite
-        vec3 col = borderRgb * borderAlpha + voiceRgb * voiceAlpha + auraCloud.rgb * auraCloud.a;
-        float outA = clamp(borderAlpha + voiceAlpha * (1.0 - borderAlpha * 0.55) + auraCloud.a * (1.0 - borderAlpha * 0.55), 0.0, 0.94);
+        // Premultiplied alpha composite: perimeter glow + interior aura cloud only.
+        // There is deliberately no second voice ribbon; speech lives in the halo above.
+        vec3 col = borderRgb * borderAlpha + auraCloud.rgb * auraCloud.a;
+        float outA = clamp(borderAlpha + auraCloud.a * (1.0 - borderAlpha * 0.55), 0.0, 0.94);
 
         vec3 outRgb = outA > 0.0001 ? min(col / max(outA, 0.001), vec3(1.0)) * outA : vec3(0.0);
         gl_FragColor = vec4(outRgb, outA);

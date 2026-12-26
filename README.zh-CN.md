@@ -93,6 +93,14 @@ git clone https://github.com/Mr-Poole3/dsh-siri-aura.git ~/dsh-siri-aura
 
 可与 `dsh-claude-style` 共存：发送按钮与语音按钮通过语义选择器（`button[aria-busy]`、`[data-voice-activity]`）定位，不依赖具体排列顺序。视觉层挂在 `shell.overlay`，状态探针挂在 `conversation.input.overlay`，设置页挂在 `settings.section` + `settings.section.icon`，不替换任何内置 UI。关闭插件后特效与音效立即移除。
 
+## 不依赖 DSH 也能验证引擎
+
+动画状态机可以离线测试：
+
+
+
+它会从 `client.js` 中提取 `createAuraEngine`，用虚拟时钟跑完整消息协议（扩散、叠加脉冲、回收、回收中途再次触发、演示自动倒放、预览自动淡出、语音、缩放、销毁），并按 worker blob 的方式重新实例化引擎——任何意外的外部变量都会直接测试失败。
+
 ## 目录结构
 
 ```
@@ -106,6 +114,7 @@ dsh-siri-aura/
 ├── docs/
 │   ├── DETAIL.md, DETAIL.zh.md
 │   └── images/          # 真实客户端截图
+├── tests/engine-smoke.mjs  # 离线引擎协议测试
 └── assets/chime.wav     # 音效原始素材（保留溯源，不随 npm 文件发布）
 ```
 

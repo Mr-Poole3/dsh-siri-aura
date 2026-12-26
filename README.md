@@ -93,6 +93,14 @@ Restart DSH (or reload the client) and the overlay plus the settings section bec
 
 Coexists with `dsh-claude-style`: buttons are located by semantics (`button[aria-busy]`, `[data-voice-activity]`) rather than layout order. The visual layer mounts in `shell.overlay`, the state probe in `conversation.input.overlay`, and the page in `settings.section` + `settings.section.icon`; no built-in UI is replaced. Disabling the plugin removes both overlay and audio.
 
+## Verify the engine without DSH
+
+The animation state machine is headless-testable:
+
+
+
+It extracts `createAuraEngine` from `client.js`, drives the whole message protocol on a virtual clock (expansion, pulse, release, mid-retraction resume, demo auto-retract, preview fade, voice, resize, dispose), and re-instantiates the engine exactly as the worker blob is built — which turns any accidental free variable into a hard failure.
+
 ## Repository layout
 
 ```
@@ -106,6 +114,7 @@ dsh-siri-aura/
 ├── docs/
 │   ├── DETAIL.md, DETAIL.zh.md
 │   └── images/          # Real client screenshots
+├── tests/engine-smoke.mjs  # Headless engine protocol test
 └── assets/chime.wav     # Original chime asset (kept for provenance, not shipped in npm files)
 ```
 

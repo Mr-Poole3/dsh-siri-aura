@@ -17,6 +17,7 @@ window.__ModuleLoader__.load({
     const OPTIMISTIC_WINDOW_MS = 1800;
     const SOUND_DEBOUNCE_MS = 180;
     const VOICE_BINS = 16;
+    const ZERO_VOICE_BINS = new Array(VOICE_BINS).fill(0);
     // Cap internal WebGL render buffer to ~640k pixels for silky 60-120fps on 4K/Retina displays
     const MAX_GL_PIXELS = 640000;
 
@@ -421,18 +422,6 @@ window.__ModuleLoader__.load({
       return 1 - k * k * k;
     }
 
-    function parseHexRgb(hex) {
-      const clean = typeof hex === 'string' ? hex.trim().replace(/^#/, '') : '';
-      if (/^[0-9a-fA-F]{6}$/.test(clean)) {
-        return [
-          parseInt(clean.slice(0, 2), 16) / 255,
-          parseInt(clean.slice(2, 4), 16) / 255,
-          parseInt(clean.slice(4, 6), 16) / 255,
-        ];
-      }
-      return [0.486, 0.42, 1.0];
-    }
-
     function sanitizeSettings(raw) {
       const src = raw && typeof raw === 'object' ? raw : {};
       const glow = Number(src.glowWidth);
@@ -816,25 +805,6 @@ window.__ModuleLoader__.load({
         if (VOICE_LABEL_RE.test(label)) return btn;
       }
       return null;
-    }
-
-    function computeFarthestCorner(origin, w, h) {
-      const corners = [
-        { x: 0, y: 0 },
-        { x: w, y: 0 },
-        { x: 0, y: h },
-        { x: w, y: h },
-      ];
-      let far = corners[0];
-      let maxD = -1;
-      for (const c of corners) {
-        const d = Math.hypot(c.x - origin.x, c.y - origin.y);
-        if (d > maxD) {
-          maxD = d;
-          far = c;
-        }
-      }
-      return { point: far, maxDist: Math.max(1, maxD) };
     }
 
     function sampleVoiceWaveform(outBins) {
@@ -1389,12 +1359,15 @@ window.__ModuleLoader__.load({
         S.origin = { x: origin.x, y: origin.y };
         S.kind = kind || 'send';
         if (S.phase === 'expanding' || S.phase === 'active') return;
+        // Continue from the current progress only when reversing a retraction;
+        // from idle/fading the wave must start at zero again.
+        const resumeFromRetract = S.phase === 'retracting';
+        S.linear = resumeFromRetract ? clamp(S.linear, 0, 1) : 0;
         S.phase = 'expanding';
-        const from = S.phase === 'retracting' ? S.linear : S.linear || 0;
-        S.linear = clamp(from, 0, 1);
         S.phaseStart = t - S.linear * EXPAND;
         S.ambient = Math.max(S.ambient, 0.04);
         S.previewUntil = 0;
+        S.demo = S.demo && S.demo.holdUntil > t ? S.demo : null;
         S.idleMessageSent = false;
         schedule();
       }
@@ -1406,6 +1379,8 @@ window.__ModuleLoader__.load({
         S.retractStart = t;
         S.phase = 'retracting';
         S.ambient = Math.max(S.ambient, 0.25);
+        S.demo = null;
+        S.previewUntil = 0;
         schedule();
       }
 
@@ -1416,10 +1391,10 @@ window.__ModuleLoader__.load({
         schedule();
       }
 
-      function advance(t) {
+      function advance(t, dt) {
         if (S.previewUntil && t >= S.previewUntil) {
           S.previewUntil = 0;
-          if (S.phase === 'active' || S.phase === 'expanding') {
+          if (S.phase === 'active') {
             S.phase = 'fading';
             S.fadeStart = t;
           }
@@ -1432,18 +1407,18 @@ window.__ModuleLoader__.load({
         if (S.phase === 'expanding') {
           const k = clamp((t - S.phaseStart) / EXPAND, 0, 1);
           S.linear = k;
-          S.ambient = Math.min(1, S.ambient + 0.06);
+          S.ambient = Math.min(1, S.ambient + 3.6 * dt);
           if (k >= 1) {
             S.linear = 1;
             S.phase = 'active';
           }
         } else if (S.phase === 'active') {
           S.linear = 1;
-          S.ambient = Math.min(1, S.ambient + 0.05);
+          S.ambient = Math.min(1, S.ambient + 3.0 * dt);
         } else if (S.phase === 'retracting') {
           const k = clamp((t - S.retractStart) / RETRACT, 0, 1);
           S.linear = S.retractFrom * (1 - k);
-          S.ambient = Math.min(1, S.ambient + 0.05);
+          S.ambient = Math.min(1, S.ambient + 3.0 * dt);
           if (k >= 1) {
             S.linear = 0;
             S.phase = 'idle';
@@ -1499,7 +1474,7 @@ window.__ModuleLoader__.load({
         const spin = S.settings.rotationSpeed;
         if (spin > 0.001) S.rotPhase = (S.rotPhase + dt * spin * 0.24) % 1;
 
-        advance(t);
+        advance(t, dt);
 
         const wantVoice = S.voiceTarget > 0.5;
         const blend = wantVoice ? 1 - Math.exp(-dt * 5.5) : 1 - Math.exp(-dt * 4.2);
@@ -1593,9 +1568,11 @@ window.__ModuleLoader__.load({
             break;
           }
           case 'resize':
-            S.w = Math.max(1, msg.w);
-            S.h = Math.max(1, msg.h);
-            sizeCanvas();
+            if (Number.isFinite(msg.w) && Number.isFinite(msg.h)) {
+              S.w = Math.max(1, msg.w);
+              S.h = Math.max(1, msg.h);
+              sizeCanvas();
+            }
             break;
           case 'settings':
             S.settings = msg.settings;
@@ -1631,12 +1608,13 @@ window.__ModuleLoader__.load({
             startExpand(msg.origin, 'send', t);
             break;
           case 'preview':
-            S.previewUntil = t + (msg.ms || 2600);
             if (S.phase === 'idle' || S.phase === 'fading') {
               S.phase = 'active';
               S.linear = 1;
               S.ambient = 0.04;
               S.phaseStart = t;
+              S.demo = null;
+              S.previewUntil = t + (msg.ms || 2600);
               S.idleMessageSent = false;
               schedule();
             }
@@ -1761,7 +1739,10 @@ window.__ModuleLoader__.load({
             }, 900);
             return;
           } catch (err) {
-            this.worker = null;
+            if (this.worker) {
+              try { this.worker.terminate(); } catch (termErr) { /* noop */ }
+              this.worker = null;
+            }
           }
         }
         this.useLocalEngine('unsupported');
@@ -1781,7 +1762,7 @@ window.__ModuleLoader__.load({
           this.stats = { avgFps: msg.avgFps, minFps: msg.minFps, frames: msg.frames };
           this.reportPath();
         } else if (msg.t === 'idle') {
-          this.stats = this.stats ? { ...this.stats } : null;
+          this.reportPath();
         }
       }
 
@@ -1849,8 +1830,13 @@ window.__ModuleLoader__.load({
         if (!force) {
           if (msg.t === 'settings') this.settings = msg.settings;
           if (msg.t === 'resize') { this.viewW = msg.w; this.viewH = msg.h; }
+          const oneShot = msg.t === 'trigger' || msg.t === 'pulse' || msg.t === 'release' || msg.t === 'demo' || msg.t === 'instant';
+          if (!oneShot) {
+            // Repeatable state: keep only the newest of each kind.
+            this.queue = this.queue.filter((q) => q.t !== msg.t);
+          }
           this.queue.push(msg);
-          if (this.queue.length > 24) this.queue.shift();
+          if (this.queue.length > 32) this.queue.shift();
         }
       }
 
@@ -1884,6 +1870,7 @@ window.__ModuleLoader__.load({
         this.stats = null;
         this.localMode = false;
         this.path = 'pending';
+        this.reportPath();
       }
 
       // Overlay unmount releases GPU/worker resources but keeps the bridge reusable,
@@ -1933,14 +1920,14 @@ window.__ModuleLoader__.load({
         this.optimisticUntil = 0;
         this.optimisticSessionId = null;
         this.sendClickLatchUntil = 0;
-        this.lastUserGestureAt = -Infinity;
+
 
         this.voicePhase = 'idle';
         this.voiceActive = false;
         this.pendingVoiceClickAnchor = null;
         this.pendingVoiceClickAt = 0;
 
-        this.statsPushTimer = 0;
+
         this.lastVoiceSampleAt = 0;
         this.rawBins = new Float32Array(VOICE_BINS);
         this.demoUntil = 0;
@@ -2240,7 +2227,7 @@ window.__ModuleLoader__.load({
         const nextActive = nextPhase === 'requesting' || nextPhase === 'recording' || nextPhase === 'transcribing';
         this.voiceActive = nextActive;
 
-        this.bridge.post({ t: 'voice', active: nextActive, level: 0, bins: null });
+        this.bridge.post({ t: 'voice', active: nextActive, level: 0, bins: ZERO_VOICE_BINS });
 
         if (silent) return;
         if (!prevActive && nextActive) {
@@ -2265,7 +2252,7 @@ window.__ModuleLoader__.load({
       sampleVoice() {
         if (!this.voiceActive) return;
         if (this.voicePhase !== 'recording') {
-          this.bridge.post({ t: 'voice', active: true, level: 0, bins: null });
+          this.bridge.post({ t: 'voice', active: true, level: 0, bins: ZERO_VOICE_BINS });
           return;
         }
         const now = performance.now();

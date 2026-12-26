@@ -1004,7 +1004,8 @@ window.__ModuleLoader__.load({
         float edgeDist = max(0.0, -sd);
 
         // GPU early-out for interior pixels when steady marquee is active with no traveling cloud
-        float maxEdgeReach = 64.0 + uGlowWidth * 60.0 + uVoiceMix * 40.0;
+        float maxEdgeReach = 64.0 + uGlowWidth * 60.0
+                        + uVoiceMix * (40.0 + uVoiceLevel * 200.0 * clamp(uGlowWidth, 0.6, 1.8));
         if (edgeDist > maxEdgeReach && uProgress >= 0.998 && uPulse0.w <= 0.0 && uPulse1.w <= 0.0) {
           gl_FragColor = vec4(0.0);
           return;
@@ -1076,6 +1077,29 @@ window.__ModuleLoader__.load({
         borderRgb += mix(edgeColor, vec3(1.0), mix(0.15, 0.42, uIsDark)) * farSpark * 0.52;
         borderAlpha += farSpark * 0.34;
 
+        // Voice feedback: a band that grows INWARD from the left and right edges only,
+        // with a bright frontier that travels outward as the speaker gets louder. It is
+        // the same palette and the same light surface as the marquee, never a second line.
+        float voiceBand = 0.0;
+        if (uVoiceMix > 0.001) {
+          float sideDist = min(p.x, uRes.x - p.x);
+          // keep the band off the top/bottom edges (the brief is sides only)
+          float sideWindow = smoothstep(0.0, uRes.y * 0.14, p.y) * smoothstep(0.0, uRes.y * 0.14, uRes.y - p.y);
+
+          float reach = uVoiceMix * (8.0 + uVoiceLevel * 118.0) * (0.55 + 0.45 * clamp(uGlowWidth, 0.6, 1.8));
+          float body = exp(-sideDist / max(reach * 0.72, 5.0));
+          float frontier = exp(-pow((sideDist - reach * 0.88) / max(6.0, reach * 0.22), 2.0));
+
+          float v = clamp(p.y / max(uRes.y, 1.0), 0.0, 1.0);
+          float binAt = sampleVoiceBin(v);
+          float ripple = 0.80 + 0.20 * sin(v * 21.0 - uTime * 3.2 + binAt * 2.8);
+
+          voiceBand = (body * 0.14 + frontier * 0.60) * ripple * sideWindow * uVoiceMix
+                    * (0.10 + uVoiceLevel * 0.62);
+          voiceBand = clamp(voiceBand, 0.0, 0.40);
+        }
+        vec3 voiceRgb = edgeColor * (0.86 + voiceBand * 0.35);
+
         // Interior luminous aura cloud (fills entire expanding region, dissolves cleanly after full expansion)
         vec4 auraCloud = computeAuraCloud(p, uOrigin, uProgress, uMaxDist, perimNorm);
 
@@ -1090,10 +1114,9 @@ window.__ModuleLoader__.load({
           auraCloud.a = clamp(auraCloud.a + p1.a * (1.0 - auraCloud.a * 0.5), 0.0, 0.66);
         }
 
-        // Premultiplied alpha composite: perimeter glow + interior aura cloud only.
-        // There is deliberately no second voice ribbon; speech lives in the halo above.
-        vec3 col = borderRgb * borderAlpha + auraCloud.rgb * auraCloud.a;
-        float outA = clamp(borderAlpha + auraCloud.a * (1.0 - borderAlpha * 0.55), 0.0, 0.94);
+        // Premultiplied alpha composite: perimeter glow + lateral voice band + interior cloud.
+        vec3 col = borderRgb * borderAlpha + voiceRgb * voiceBand + auraCloud.rgb * auraCloud.a;
+        float outA = clamp(borderAlpha + voiceBand * (1.0 - borderAlpha * 0.5) + auraCloud.a * (1.0 - borderAlpha * 0.55), 0.0, 0.94);
 
         vec3 outRgb = outA > 0.0001 ? min(col / max(outA, 0.001), vec3(1.0)) * outA : vec3(0.0);
         gl_FragColor = vec4(outRgb, outA);
@@ -2217,7 +2240,14 @@ window.__ModuleLoader__.load({
 
         if (silent) return;
         if (!prevActive && nextActive) {
-          if (this.settings.triggerOnVoice) this.triggerShockwave('voice', null, false);
+          if (!this.settings.triggerOnVoice) return;
+          if (this.active) {
+            // A task is already running, so the marquee is already on screen: hand that
+            // same band over to voice feedback instead of firing a second shockwave.
+            // The origin stays where it was, so the eventual retraction returns there.
+            return;
+          }
+          this.triggerShockwave('voice', null, false);
           return;
         }
         if (prevActive && !nextActive) {

@@ -41,6 +41,11 @@ window.__ModuleLoader__.load({
 
     const LOCALE_DICTS = {
       zh: {
+        renderPath: '渲染通道',
+        renderWorker: '离屏 Worker（独立线程）',
+        renderMain: '主线程',
+        renderNone: '不可用',
+        fpsLine: '最近动画 {fps} fps（最低 {min}）',
         nav: '流光冲击波',
         title: '流光冲击波（Siri Aura）',
         subtitle: '自定义彩色光晕扩散、四周边缘跑马灯与触发音效',
@@ -68,6 +73,11 @@ window.__ModuleLoader__.load({
         presetsLabel: '常用色',
       },
       en: {
+        renderPath: 'Render path',
+        renderWorker: 'Offscreen worker thread',
+        renderMain: 'Main thread',
+        renderNone: 'Unavailable',
+        fpsLine: 'Last animation {fps} fps (min {min})',
         nav: 'Siri aura',
         title: 'Siri aura',
         subtitle: 'Customize luminous aura expansion, edge marquee, and trigger audio',
@@ -378,6 +388,28 @@ window.__ModuleLoader__.load({
         font-size: 12px;
         color: var(--dsw-alias-label-secondary);
       }
+      .sa-status {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        padding-top: 4px;
+        font-size: 12px;
+        line-height: 18px;
+        color: var(--dsw-alias-label-secondary);
+      }
+      .sa-status-label {
+        color: var(--dsw-alias-label-tertiary);
+      }
+      .sa-status-value {
+        font-variant-numeric: tabular-nums;
+        color: var(--dsw-alias-label-primary);
+      }
+      .sa-status-fps {
+        margin-left: auto;
+        color: var(--dsw-alias-label-secondary);
+        font-variant-numeric: tabular-nums;
+      }
     `;
 
     function clamp(v, lo, hi) {
@@ -514,19 +546,49 @@ window.__ModuleLoader__.load({
         this.disposed = false;
         this.idleHandle = null;
 
-        // Pre-decode base64 during browser idle time so first Send click does zero heavy parsing
+        // Warm the audio path while the client is idle: decode the base64 PCM and
+        // build an AudioContext up front, so the send frame does zero audio work.
+        // An AudioContext created before a user gesture simply starts suspended.
         if (typeof window !== 'undefined') {
           const warm = () => {
-            if (this.disposed || this.rawBytes) return;
+            if (this.disposed) return;
             try {
-              this.rawBytes = base64ToUint8Array(this.base64Wav);
-            } catch {}
+              if (!this.rawBytes) this.rawBytes = base64ToUint8Array(this.base64Wav);
+            } catch (err) {
+              return;
+            }
+            this.prepareContext();
           };
           if (typeof window.requestIdleCallback === 'function') {
-            this.idleHandle = { kind: 'idle', id: window.requestIdleCallback(warm, { timeout: 1000 }) };
+            this.idleHandle = { kind: 'idle', id: window.requestIdleCallback(warm, { timeout: 1200 }) };
           } else {
-            this.idleHandle = { kind: 'timer', id: setTimeout(warm, 350) };
+            this.idleHandle = { kind: 'timer', id: setTimeout(warm, 400) };
           }
+        }
+      }
+
+      prepareContext() {
+        if (this.disposed || typeof window === 'undefined') return;
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return;
+        if (!this.audioCtx) {
+          try {
+            this.audioCtx = new Ctx();
+          } catch (err) {
+            return;
+          }
+        }
+        if (!this.buffer && !this.decoding && this.decodeAttempts < 2) {
+          this.decodeAttempts += 1;
+          const ctx = this.audioCtx;
+          this.decoding = Promise.resolve()
+            .then(() => ctx.decodeAudioData(this.getRawBufferCopy()))
+            .then((decoded) => {
+              if (!this.disposed) this.buffer = decoded;
+            })
+            .catch(() => {
+              this.decoding = null;
+            });
         }
       }
 
@@ -546,28 +608,10 @@ window.__ModuleLoader__.load({
 
       unlock() {
         if (this.disposed || typeof window === 'undefined') return;
-        const Ctx = window.AudioContext || window.webkitAudioContext;
-        if (!Ctx) return;
-        if (!this.audioCtx) {
-          try {
-            this.audioCtx = new Ctx();
-          } catch {
-            return;
-          }
-        }
-        if (this.audioCtx.state === 'suspended') {
-          this.audioCtx.resume().catch(() => {});
-        }
-        if (!this.buffer && !this.decoding && this.decodeAttempts < 2 && this.audioCtx) {
-          this.decodeAttempts += 1;
-          this.decoding = Promise.resolve()
-            .then(() => this.audioCtx.decodeAudioData(this.getRawBufferCopy()))
-            .then((decoded) => {
-              if (!this.disposed) this.buffer = decoded;
-            })
-            .catch(() => {
-              this.decoding = null;
-            });
+        this.prepareContext();
+        if (this.audioCtx && this.audioCtx.state === 'suspended') {
+          const resuming = this.audioCtx.resume();
+          if (resuming && typeof resuming.catch === 'function') resuming.catch(() => {});
         }
       }
 
@@ -1100,17 +1144,126 @@ window.__ModuleLoader__.load({
       }
     `;
 
-    class WebGLRenderer {
-      constructor(canvas) {
-        this.canvas = canvas;
-        const attrs = { alpha: true, antialias: false, depth: false, stencil: false, premultipliedAlpha: true, powerPreference: 'high-performance' };
-        this.gl = canvas.getContext('webgl2', attrs) || canvas.getContext('webgl', attrs);
-        if (!this.gl) throw new Error('WebGL unavailable');
-        this.init();
+// -------------------------------------------------------------------------
+    // Aura engine — one self-contained implementation that runs either inside an
+    // OffscreenCanvas worker (preferred) or on the main thread (fallback).
+    // It owns its own clock, so DSH re-rendering the React tree cannot stall it.
+    // -------------------------------------------------------------------------
+    function createAuraEngine(env, CFG) {
+      const perf = env.performance;
+      const now = () => perf.now();
+      const hasRaf = typeof env.requestAnimationFrame === 'function';
+      const setT = env.setTimeout.bind(env);
+      const clearT = env.clearTimeout.bind(env);
+      const send = typeof env.postMessage === 'function' ? (m) => env.postMessage(m) : () => {};
+
+      const VERT = CFG.VERT;
+      const FRAG = CFG.FRAG;
+      const MAX_PIX = CFG.MAX_GL_PIXELS;
+      const EXPAND = CFG.EXPAND_MS;
+      const RETRACT = CFG.RETRACT_MS;
+      const PULSE_MS = CFG.PULSE_MS;
+      const BINS = CFG.VOICE_BINS;
+      const TARGET_MS = 1000 / (CFG.TARGET_HZ || 120);
+
+      const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+      const easeOutCubic = (t) => {
+        const k = 1 - clamp(t, 0, 1);
+        return 1 - k * k * k;
+      };
+      const parseHex = (hex) => {
+        const clean = typeof hex === 'string' ? hex.trim().replace(/^#/, '') : '';
+        if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+          return [
+            parseInt(clean.slice(0, 2), 16) / 255,
+            parseInt(clean.slice(2, 4), 16) / 255,
+            parseInt(clean.slice(4, 6), 16) / 255,
+          ];
+        }
+        return [0.486, 0.42, 1];
+      };
+      const farthestCorner = (origin, w, h) => {
+        const corners = [[0, 0], [w, 0], [0, h], [w, h]];
+        let best = corners[0];
+        let maxD = -1;
+        for (let i = 0; i < 4; i++) {
+          const d = Math.sqrt((corners[i][0] - origin.x) ** 2 + (corners[i][1] - origin.y) ** 2);
+          if (d > maxD) {
+            maxD = d;
+            best = corners[i];
+          }
+        }
+        return { point: { x: best[0], y: best[1] }, maxDist: Math.max(1, maxD) };
+      };
+
+      const S = {
+        canvas: null,
+        gl: null,
+        prog: null,
+        uniforms: null,
+        vbo: null,
+        w: 1440,
+        h: 900,
+        phase: 'idle',
+        linear: 0,
+        phaseStart: 0,
+        retractFrom: 0,
+        retractStart: 0,
+        fadeStart: 0,
+        ambient: 0,
+        origin: { x: 0, y: 0 },
+        kind: 'send',
+        pulses: [],
+        timeSec: 0,
+        rotPhase: 0,
+        lastTick: 0,
+        settings: { glowWidth: 1, rotationSpeed: 0.4, colorMode: 'rainbow', solidColor: '#7C6BFF' },
+        solidRgb: [0.486, 0.42, 1],
+        isDark: true,
+        voiceMix: 0,
+        voiceTarget: 0,
+        voiceLevel: 0,
+        rawLevel: 0,
+        voiceBins: new Float32Array(BINS),
+        rawBins: new Float32Array(BINS),
+        demo: null,
+        previewUntil: 0,
+        running: false,
+        timer: null,
+        idleMessageSent: false,
+        stats: null,
+        disposed: false,
+      };
+
+      // --- GL -----------------------------------------------------------------
+      function disposeGl() {
+        if (S.gl) {
+          try {
+            if (S.vbo) S.gl.deleteBuffer(S.vbo);
+            if (S.prog) S.gl.deleteProgram(S.prog);
+          } catch (err) {
+            /* context already gone */
+          }
+        }
+        S.gl = null;
+        S.prog = null;
+        S.uniforms = null;
+        S.vbo = null;
       }
 
-      init() {
-        const gl = this.gl;
+      function initGl(canvas) {
+        const attrs = {
+          alpha: true,
+          antialias: false,
+          depth: false,
+          stencil: false,
+          premultipliedAlpha: true,
+          powerPreference: 'high-performance',
+          desynchronized: true,
+        };
+        const gl = canvas.getContext('webgl2', attrs) || canvas.getContext('webgl', attrs);
+        if (!gl) return false;
+
         const compile = (type, src) => {
           const sh = gl.createShader(type);
           gl.shaderSource(sh, src);
@@ -1123,8 +1276,8 @@ window.__ModuleLoader__.load({
           return sh;
         };
 
-        const vs = compile(gl.VERTEX_SHADER, VERT_SRC);
-        const fs = compile(gl.FRAGMENT_SHADER, FRAG_SRC);
+        const vs = compile(gl.VERTEX_SHADER, VERT);
+        const fs = compile(gl.FRAGMENT_SHADER, FRAG);
         const prog = gl.createProgram();
         gl.attachShader(prog, vs);
         gl.attachShader(prog, fs);
@@ -1136,17 +1289,19 @@ window.__ModuleLoader__.load({
           gl.deleteProgram(prog);
           throw new Error(msg);
         }
-        this.program = prog;
         gl.useProgram(prog);
 
-        this.vbo = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+        const vbo = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
         const loc = gl.getAttribLocation(prog, 'aPos');
         gl.enableVertexAttribArray(loc);
         gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
 
-        this.u = {
+        S.gl = gl;
+        S.prog = prog;
+        S.vbo = vbo;
+        S.uniforms = {
           res: gl.getUniformLocation(prog, 'uRes'),
           pixelRes: gl.getUniformLocation(prog, 'uPixelRes'),
           time: gl.getUniformLocation(prog, 'uTime'),
@@ -1168,242 +1323,613 @@ window.__ModuleLoader__.load({
           pulse0: gl.getUniformLocation(prog, 'uPulse0'),
           pulse1: gl.getUniformLocation(prog, 'uPulse1'),
         };
+        canvas.addEventListener('webglcontextlost', (e) => {
+          e.preventDefault();
+          disposeGl();
+          send({ t: 'fallback', reason: 'context-lost' });
+        }, false);
+        return true;
       }
 
-      resize(w, h) {
-        // Smart downsampling capped at MAX_GL_PIXELS keeps full-screen glow at locked 60-120fps on Retina/4K
-        const area = Math.max(1, w * h);
-        const scale = Math.min(1.0, Math.sqrt(MAX_GL_PIXELS / area));
-        const pw = Math.max(1, Math.round(w * scale));
-        const ph = Math.max(1, Math.round(h * scale));
-        if (this.canvas.width !== pw || this.canvas.height !== ph) {
-          this.canvas.width = pw;
-          this.canvas.height = ph;
-          this.gl.viewport(0, 0, pw, ph);
+      function sizeCanvas() {
+        if (!S.canvas) return;
+        const area = Math.max(1, S.w * S.h);
+        const scale = Math.min(1, Math.sqrt(MAX_PIX / area));
+        const pw = Math.max(1, Math.round(S.w * scale));
+        const ph = Math.max(1, Math.round(S.h * scale));
+        if (S.canvas.width !== pw || S.canvas.height !== ph) {
+          S.canvas.width = pw;
+          S.canvas.height = ph;
+          if (S.gl) S.gl.viewport(0, 0, pw, ph);
         }
       }
 
-      clear() {
-        const gl = this.gl;
+      function draw() {
+        const gl = S.gl;
+        if (!gl || !S.canvas) return;
+        gl.useProgram(S.prog);
         gl.clearColor(0, 0, 0, 0);
         gl.clear(gl.COLOR_BUFFER_BIT);
-      }
 
-      render(state) {
-        const gl = this.gl;
-        gl.useProgram(this.program);
-        gl.clearColor(0, 0, 0, 0);
-        gl.clear(gl.COLOR_BUFFER_BIT);
+        const far = farthestCorner(S.origin, S.w, S.h);
+        const direction = S.phase === 'expanding' ? 1 : S.phase === 'retracting' ? -1 : 0;
+        const u = S.uniforms;
 
-        gl.uniform2f(this.u.res, state.width, state.height);
-        gl.uniform2f(this.u.pixelRes, this.canvas.width, this.canvas.height);
-        gl.uniform1f(this.u.time, state.timeSec);
-        gl.uniform1f(this.u.rotPhase, state.rotPhase);
-        gl.uniform1f(this.u.rotSpeed, state.rotSpeed);
-        gl.uniform1f(this.u.glowWidth, state.glowWidth);
-        gl.uniform1f(this.u.colorMode, state.isSolid ? 1.0 : 0.0);
-        gl.uniform3f(this.u.solidColor, state.solidRgb[0], state.solidRgb[1], state.solidRgb[2]);
-        gl.uniform1f(this.u.progress, state.easedProgress);
-        gl.uniform1f(this.u.ambientFade, state.ambientFade);
-        gl.uniform2f(this.u.origin, state.origin.x, state.origin.y);
-        gl.uniform2f(this.u.farPoint, state.farPoint.x, state.farPoint.y);
-        gl.uniform1f(this.u.maxDist, state.maxDist);
-        gl.uniform1f(this.u.isDark, state.isDark ? 1.0 : 0.0);
-        gl.uniform1f(this.u.direction, state.direction);
-        gl.uniform1f(this.u.voiceMix, state.voiceMix);
-        gl.uniform1f(this.u.voiceLevel, state.voiceLevel);
-        gl.uniform1fv(this.u.voiceWave, state.voiceBins);
+        gl.uniform2f(u.res, S.w, S.h);
+        gl.uniform2f(u.pixelRes, S.canvas.width, S.canvas.height);
+        gl.uniform1f(u.time, S.timeSec);
+        gl.uniform1f(u.rotPhase, S.rotPhase);
+        gl.uniform1f(u.rotSpeed, S.settings.rotationSpeed);
+        gl.uniform1f(u.glowWidth, S.settings.glowWidth);
+        gl.uniform1f(u.colorMode, S.settings.colorMode === 'solid' ? 1 : 0);
+        gl.uniform3f(u.solidColor, S.solidRgb[0], S.solidRgb[1], S.solidRgb[2]);
+        gl.uniform1f(u.progress, easeOutCubic(S.linear));
+        gl.uniform1f(u.ambientFade, S.ambient);
+        gl.uniform2f(u.origin, S.origin.x, S.origin.y);
+        gl.uniform2f(u.farPoint, far.point.x, far.point.y);
+        gl.uniform1f(u.maxDist, far.maxDist);
+        gl.uniform1f(u.isDark, S.isDark ? 1 : 0);
+        gl.uniform1f(u.direction, direction);
+        gl.uniform1f(u.voiceMix, S.voiceMix);
+        gl.uniform1f(u.voiceLevel, S.voiceLevel);
+        gl.uniform1fv(u.voiceWave, S.voiceBins);
 
-        const p0 = state.pulses[0];
-        const p1 = state.pulses[1];
-        if (p0) {
-          gl.uniform4f(this.u.pulse0, p0.x, p0.y, p0.progress, p0.maxDist);
-        } else {
-          gl.uniform4f(this.u.pulse0, 0, 0, 0, 0);
-        }
-        if (p1) {
-          gl.uniform4f(this.u.pulse1, p1.x, p1.y, p1.progress, p1.maxDist);
-        } else {
-          gl.uniform4f(this.u.pulse1, 0, 0, 0, 0);
-        }
+        const p0 = S.pulses[0];
+        const p1 = S.pulses[1];
+        if (p0) gl.uniform4f(u.pulse0, p0.x, p0.y, p0.progress, p0.maxDist);
+        else gl.uniform4f(u.pulse0, 0, 0, 0, 0);
+        if (p1) gl.uniform4f(u.pulse1, p1.x, p1.y, p1.progress, p1.maxDist);
+        else gl.uniform4f(u.pulse1, 0, 0, 0, 0);
 
         gl.drawArrays(gl.TRIANGLES, 0, 3);
       }
 
-      dispose() {
-        const gl = this.gl;
-        if (!gl) return;
-        if (this.vbo) gl.deleteBuffer(this.vbo);
-        if (this.program) gl.deleteProgram(this.program);
+      // --- state machine ------------------------------------------------------
+      function startExpand(origin, kind, t) {
+        S.origin = { x: origin.x, y: origin.y };
+        S.kind = kind || 'send';
+        if (S.phase === 'expanding' || S.phase === 'active') return;
+        S.phase = 'expanding';
+        const from = S.phase === 'retracting' ? S.linear : S.linear || 0;
+        S.linear = clamp(from, 0, 1);
+        S.phaseStart = t - S.linear * EXPAND;
+        S.ambient = Math.max(S.ambient, 0.04);
+        S.previewUntil = 0;
+        S.idleMessageSent = false;
+        schedule();
       }
+
+      function startRetract(origin, t) {
+        if (S.phase === 'idle') return;
+        if (origin) S.origin = { x: origin.x, y: origin.y };
+        S.retractFrom = S.linear;
+        S.retractStart = t;
+        S.phase = 'retracting';
+        S.ambient = Math.max(S.ambient, 0.25);
+        schedule();
+      }
+
+      function addPulse(origin, t) {
+        const far = farthestCorner(origin, S.w, S.h);
+        S.pulses.push({ x: origin.x, y: origin.y, maxDist: far.maxDist, start: t, progress: 0 });
+        if (S.pulses.length > 2) S.pulses.shift();
+        schedule();
+      }
+
+      function advance(t) {
+        if (S.previewUntil && t >= S.previewUntil) {
+          S.previewUntil = 0;
+          if (S.phase === 'active' || S.phase === 'expanding') {
+            S.phase = 'fading';
+            S.fadeStart = t;
+          }
+        }
+        if (S.demo && t >= S.demo.holdUntil && (S.phase === 'expanding' || S.phase === 'active')) {
+          const origin = S.demo.origin;
+          S.demo = null;
+          startRetract(origin, t);
+        }
+        if (S.phase === 'expanding') {
+          const k = clamp((t - S.phaseStart) / EXPAND, 0, 1);
+          S.linear = k;
+          S.ambient = Math.min(1, S.ambient + 0.06);
+          if (k >= 1) {
+            S.linear = 1;
+            S.phase = 'active';
+          }
+        } else if (S.phase === 'active') {
+          S.linear = 1;
+          S.ambient = Math.min(1, S.ambient + 0.05);
+        } else if (S.phase === 'retracting') {
+          const k = clamp((t - S.retractStart) / RETRACT, 0, 1);
+          S.linear = S.retractFrom * (1 - k);
+          S.ambient = Math.min(1, S.ambient + 0.05);
+          if (k >= 1) {
+            S.linear = 0;
+            S.phase = 'idle';
+            S.ambient = 0;
+            S.retractFrom = 0;
+          }
+        } else if (S.phase === 'fading') {
+          const k = clamp((t - S.fadeStart) / 240, 0, 1);
+          S.ambient = 1 - k;
+          if (k >= 1) {
+            S.ambient = 0;
+            S.linear = 0;
+            S.phase = 'idle';
+          }
+        }
+      }
+
+      function needsFrame() {
+        return S.phase !== 'idle' || S.ambient > 0.002 || S.voiceMix > 0.002 || S.pulses.length > 0;
+      }
+
+      function publishStats(t) {
+        if (!S.stats) S.stats = { frames: 0, sum: 0, max: 0, since: t };
+        const st = S.stats;
+        if (st.frames >= 8 && t - st.since >= 400) {
+          const avgMs = st.sum / st.frames;
+          send({
+            t: 'stats',
+            avgFps: Math.round(1000 / Math.max(avgMs, 0.001)),
+            minFps: Math.round(1000 / Math.max(st.max, 0.001)),
+            frames: st.frames,
+          });
+          S.stats = { frames: 0, sum: 0, max: 0, since: t };
+        }
+      }
+
+      function step(waitMs) {
+        S.timer = null;
+        if (S.disposed) return;
+        const t = now();
+        const dtMs = S.lastTick ? clamp(t - S.lastTick, 0, 60) : 16;
+        S.lastTick = t;
+        const dt = dtMs / 1000;
+
+        if (S.stats && needsFrame()) {
+          S.stats.frames += 1;
+          S.stats.sum += dtMs;
+          if (dtMs > S.stats.max) S.stats.max = dtMs;
+          publishStats(t);
+        }
+
+        S.timeSec += dt;
+        const spin = S.settings.rotationSpeed;
+        if (spin > 0.001) S.rotPhase = (S.rotPhase + dt * spin * 0.24) % 1;
+
+        advance(t);
+
+        const wantVoice = S.voiceTarget > 0.5;
+        const blend = wantVoice ? 1 - Math.exp(-dt * 5.5) : 1 - Math.exp(-dt * 4.2);
+        S.voiceMix += (S.voiceTarget - S.voiceMix) * blend;
+        if (Math.abs(S.voiceTarget - S.voiceMix) < 0.002) S.voiceMix = S.voiceTarget;
+
+        if (wantVoice) {
+          const levelRate = S.voiceLevel < S.rawLevel ? 14 : 5.5;
+          S.voiceLevel += (S.rawLevel - S.voiceLevel) * Math.min(1, dt * levelRate);
+          for (let i = 0; i < BINS; i++) {
+            const target = S.rawBins[i];
+            const rate = target > S.voiceBins[i] ? 13 : 5;
+            S.voiceBins[i] += (target - S.voiceBins[i]) * Math.min(1, dt * rate);
+          }
+        } else {
+          const decay = Math.min(1, dt * 6.5);
+          S.voiceLevel += -S.voiceLevel * decay;
+          for (let i = 0; i < BINS; i++) S.voiceBins[i] += -S.voiceBins[i] * decay;
+        }
+
+        for (let i = S.pulses.length - 1; i >= 0; i--) {
+          const p = S.pulses[i];
+          const k = (t - p.start) / PULSE_MS;
+          if (k >= 1) S.pulses.splice(i, 1);
+          else p.progress = easeOutCubic(k);
+        }
+
+        if (S.gl) {
+          sizeCanvas();
+          draw();
+        }
+
+        if (needsFrame()) {
+          if (hasRaf) {
+            S.timer = { kind: 'raf', id: env.requestAnimationFrame(step) };
+          } else {
+            const spent = now() - t;
+            const wait = Math.max(1, Math.round(TARGET_MS - spent));
+            S.timer = { kind: 'timeout', id: setT(step, wait) };
+          }
+        } else {
+          S.running = false;
+          if (!S.idleMessageSent) {
+            S.idleMessageSent = true;
+            send({ t: 'idle' });
+          }
+        }
+      }
+
+      function schedule() {
+        if (S.running || S.disposed) return;
+        S.running = true;
+        S.lastTick = now();
+        S.stats = { frames: 0, sum: 0, max: 0, since: S.lastTick };
+        if (hasRaf) S.timer = { kind: 'raf', id: env.requestAnimationFrame(step) };
+        else S.timer = { kind: 'timeout', id: setT(step, 1) };
+      }
+
+      function stop() {
+        if (S.timer) {
+          if (S.timer.kind === 'raf') env.cancelAnimationFrame(S.timer.id);
+          else clearT(S.timer.id);
+          S.timer = null;
+        }
+        S.running = false;
+      }
+
+      function handle(msg) {
+        if (S.disposed || !msg || typeof msg !== 'object') return;
+        const t = now();
+        switch (msg.t) {
+          case 'init': {
+            disposeGl();
+            S.canvas = msg.canvas || null;
+            S.w = Math.max(1, msg.w || 1440);
+            S.h = Math.max(1, msg.h || 900);
+            if (msg.settings) {
+              S.settings = msg.settings;
+              S.solidRgb = parseHex(msg.settings.solidColor);
+            }
+            if (typeof msg.isDark === 'boolean') S.isDark = msg.isDark;
+            if (typeof msg.rotPhase === 'number') S.rotPhase = msg.rotPhase;
+            let ok = false;
+            try {
+              ok = Boolean(S.canvas) && initGl(S.canvas);
+            } catch (err) {
+              ok = false;
+            }
+            sizeCanvas();
+            send(ok ? { t: 'ready' } : { t: 'fallback', reason: 'no-webgl' });
+            break;
+          }
+          case 'resize':
+            S.w = Math.max(1, msg.w);
+            S.h = Math.max(1, msg.h);
+            sizeCanvas();
+            break;
+          case 'settings':
+            S.settings = msg.settings;
+            S.solidRgb = parseHex(msg.settings.solidColor);
+            if (!needsFrame()) send({ t: 'idle' });
+            break;
+          case 'theme':
+            S.isDark = Boolean(msg.isDark);
+            break;
+          case 'trigger':
+            if (S.phase === 'expanding' || S.phase === 'active') addPulse(msg.origin, t);
+            else startExpand(msg.origin, msg.kind, t);
+            break;
+          case 'pulse':
+            addPulse(msg.origin, t);
+            break;
+          case 'instant':
+            S.origin = { x: msg.origin.x, y: msg.origin.y };
+            S.kind = msg.kind || 'send';
+            S.phase = 'active';
+            S.linear = 1;
+            S.ambient = 0.05;
+            S.previewUntil = 0;
+            S.demo = null;
+            S.idleMessageSent = false;
+            schedule();
+            break;
+          case 'release':
+            startRetract(msg.origin || null, t);
+            break;
+          case 'demo':
+            S.demo = { origin: { x: msg.origin.x, y: msg.origin.y }, holdUntil: t + EXPAND + (msg.holdMs || 1800) };
+            startExpand(msg.origin, 'send', t);
+            break;
+          case 'preview':
+            S.previewUntil = t + (msg.ms || 2600);
+            if (S.phase === 'idle' || S.phase === 'fading') {
+              S.phase = 'active';
+              S.linear = 1;
+              S.ambient = 0.04;
+              S.phaseStart = t;
+              S.idleMessageSent = false;
+              schedule();
+            }
+            break;
+          case 'voice':
+            S.voiceTarget = msg.active ? 1 : 0;
+            S.rawLevel = clamp(msg.level || 0, 0, 1);
+            if (msg.bins && msg.bins.length === BINS) {
+              for (let i = 0; i < BINS; i++) S.rawBins[i] = clamp(msg.bins[i], 0, 1);
+            }
+            if (msg.active && !needsFrame()) schedule();
+            break;
+          case 'dispose':
+            stop();
+            disposeGl();
+            S.canvas = null;
+            S.disposed = true;
+            S.pulses.length = 0;
+            break;
+          default:
+            break;
+        }
+        if (msg.t !== 'dispose' && msg.t !== 'init' && needsFrame()) schedule();
+      }
+
+      return { handle, stop, schedule, stats: () => S.stats };
+    }
+
+    const ENGINE_CFG = {
+      VERT: VERT_SRC,
+      FRAG: FRAG_SRC,
+      MAX_GL_PIXELS,
+      EXPAND_MS: EXPAND_DURATION_MS,
+      RETRACT_MS: RETRACT_DURATION_MS,
+      PULSE_MS: PULSE_DURATION_MS,
+      VOICE_BINS,
+      TARGET_HZ: 120,
+    };
+
+    let workerObjectUrl = null;
+    function getWorkerUrl() {
+      if (workerObjectUrl) return workerObjectUrl;
+      const src = [
+        "'use strict';",
+        'var createAuraEngine = (' + createAuraEngine.toString() + ');',
+        'var engine = createAuraEngine(self, ' + JSON.stringify(ENGINE_CFG) + ');',
+        'self.onmessage = function (e) { engine.handle(e.data); };',
+      ].join('\n');
+      workerObjectUrl = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+      return workerObjectUrl;
     }
 
     // -------------------------------------------------------------------------
-    // Canvas 2D Fallback Renderer (full feature parity if WebGL is unavailable)
+    // Render bridge: prefers an OffscreenCanvas worker, falls back in-process.
     // -------------------------------------------------------------------------
-    class Canvas2DRenderer {
-      constructor(canvas) {
+    class AuraBridge {
+      constructor(settingsStore) {
+        this.settings = settingsStore.get();
+        this.host = null;
+        this.canvas = null;
+        this.worker = null;
+        this.engine = null;
+        this.path = 'pending';
+        this.queue = [];
+        this.stats = null;
+        this.statsListeners = new Set();
+        this.viewW = typeof window !== 'undefined' ? window.innerWidth || 1440 : 1440;
+        this.viewH = typeof window !== 'undefined' ? window.innerHeight || 900 : 900;
+        this.disposed = false;
+        this.localMode = false;
+        this.readyTimer = 0;
+      }
+
+      reportPath() {
+        const payload = { path: this.path, stats: this.stats };
+        for (const fn of this.statsListeners) {
+          try {
+            fn(payload);
+          } catch (err) {
+            /* listener */
+          }
+        }
+      }
+
+      onStats(listener) {
+        this.statsListeners.add(listener);
+        listener({ path: this.path, stats: this.stats });
+        return () => this.statsListeners.delete(listener);
+      }
+
+      attach(host) {
+        if (!host || this.disposed) return;
+        this.host = host;
+        this.viewW = window.innerWidth || 1440;
+        this.viewH = window.innerHeight || 900;
+        const canvas = document.createElement('canvas');
+        canvas.style.cssText = 'display:block;width:100%;height:100%;pointer-events:none';
+        host.appendChild(canvas);
         this.canvas = canvas;
-        this.ctx = canvas ? canvas.getContext('2d') : null;
+        this.tryWorker(canvas);
       }
 
-      resize(w, h) {
-        if (!this.ctx) return;
-        const area = Math.max(1, w * h);
-        const scale = Math.min(1.0, Math.sqrt(MAX_GL_PIXELS / area));
-        const pw = Math.max(1, Math.round(w * scale));
-        const ph = Math.max(1, Math.round(h * scale));
-        if (this.canvas.width !== pw || this.canvas.height !== ph) {
-          this.canvas.width = pw;
-          this.canvas.height = ph;
-        }
-        this.ctx.setTransform(pw / Math.max(1, w), 0, 0, ph / Math.max(1, h), 0, 0);
-      }
-
-      clear() {
-        if (!this.ctx) return;
-        this.ctx.save();
-        this.ctx.setTransform(1, 0, 0, 1, 0, 0);
-        this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-        this.ctx.restore();
-      }
-
-      createStrokeStyle(ctx, w, h, state, phaseOffset) {
-        if (state.isSolid) return state.solidHex;
-        const angle = (state.rotPhase + phaseOffset) * Math.PI * 2;
-        const cx = w * 0.5;
-        const cy = h * 0.5;
-        const r = Math.hypot(w, h) * 0.52;
-        const g = ctx.createLinearGradient(
-          cx + Math.cos(angle) * r,
-          cy + Math.sin(angle) * r,
-          cx - Math.cos(angle) * r,
-          cy - Math.sin(angle) * r,
-        );
-        g.addColorStop(0.0, '#EB6BDE');
-        g.addColorStop(0.25, '#9C78FA');
-        g.addColorStop(0.50, '#54BDFF');
-        g.addColorStop(0.75, '#FF9E59');
-        g.addColorStop(1.0, '#FF6BA1');
-        return g;
-      }
-
-      drawAuraCloud(ctx, ox, oy, prog, maxDist, state) {
-        if (prog <= 0.002 || prog >= 0.998) return;
-        const fillProg = clamp(prog / 0.72, 0, 1);
-        const clearProg = clamp((prog - 0.72) / 0.28, 0, 1);
-        const fade = (1 - clearProg) * clamp(prog / 0.08, 0, 1) * state.ambientFade;
-        if (fade <= 0.002) return;
-
-        const r = Math.max(10, fillProg * (maxDist + 72));
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(ox, oy, r, 0, Math.PI * 2);
-        ctx.clip();
-        ctx.globalAlpha = 0.26 * fade;
-        ctx.fillStyle = this.createStrokeStyle(ctx, state.width, state.height, state, 0);
-        ctx.fillRect(0, 0, state.width, state.height);
-        ctx.restore();
-      }
-
-      render(state) {
-        const ctx = this.ctx;
-        if (!ctx) return;
-        const { width: w, height: h, easedProgress: p, origin, maxDist, ambientFade, voiceMix, voiceLevel, glowWidth } = state;
-        ctx.clearRect(0, 0, w, h);
-
-        this.drawAuraCloud(ctx, origin.x, origin.y, p, maxDist, state);
-        for (const pulse of state.pulses) {
-          this.drawAuraCloud(ctx, pulse.x, pulse.y, pulse.progress, pulse.maxDist, state);
-        }
-
-        const fillProg = clamp(p / 0.72, 0, 1);
-        if (fillProg > 0.001 && ambientFade > 0.002) {
-          const waveR = Math.max(0, -48 + fillProg * (maxDist + 96));
-          ctx.save();
-          if (fillProg < 0.998) {
-            ctx.beginPath();
-            ctx.arc(origin.x, origin.y, waveR, 0, Math.PI * 2);
-            ctx.clip();
+      tryWorker(canvas) {
+        let usable = typeof Worker === 'function' && typeof canvas.transferControlToOffscreen === 'function';
+        if (usable) {
+          try {
+            const worker = new Worker(getWorkerUrl(), { name: 'dsh-siri-aura' });
+            const offscreen = canvas.transferControlToOffscreen();
+            worker.addEventListener('message', (e) => this.onWorkerMessage(e.data));
+            worker.addEventListener('error', () => this.useLocalEngine('worker-error'));
+            this.worker = worker;
+            worker.postMessage({
+              t: 'init',
+              canvas: offscreen,
+              w: this.viewW,
+              h: this.viewH,
+              settings: this.settings,
+              isDark: true,
+            }, [offscreen]);
+            this.readyTimer = setTimeout(() => {
+              if (this.path === 'pending') this.useLocalEngine('worker-timeout');
+            }, 900);
+            return;
+          } catch (err) {
+            this.worker = null;
           }
+        }
+        this.useLocalEngine('unsupported');
+      }
 
-          const grad = this.createStrokeStyle(ctx, w, h, state, 0);
-          const haloWidth = 17 * glowWidth + voiceMix * (4 + voiceLevel * 14);
-          ctx.globalAlpha = clamp(0.26 * (0.62 + glowWidth * 0.38), 0.15, 0.48) * ambientFade;
-          ctx.strokeStyle = grad;
-          ctx.lineWidth = haloWidth * 2;
-          ctx.strokeRect(0, 0, w, h);
-
-          ctx.globalAlpha = clamp(0.74 * (0.62 + glowWidth * 0.38), 0.45, 0.92) * ambientFade;
-          ctx.lineWidth = Math.max(2, 4 * (0.55 + glowWidth * 0.45));
-          ctx.strokeRect(1, 1, w - 2, h - 2);
-
-          if (voiceMix > 0.01) {
-            const vGrad = this.createStrokeStyle(ctx, w, h, state, 0.32);
-            const inset = 8 * clamp(glowWidth, 0.6, 1.5) + voiceLevel * 5;
-            ctx.globalAlpha = (0.28 + voiceLevel * 0.34) * voiceMix * ambientFade;
-            ctx.strokeStyle = vGrad;
-            ctx.lineWidth = 2.5 + voiceLevel * 3.0;
-            ctx.strokeRect(inset, inset, Math.max(0, w - inset * 2), Math.max(0, h - inset * 2));
-          }
-          ctx.restore();
+      onWorkerMessage(msg) {
+        if (!msg || this.disposed) return;
+        if (msg.t === 'ready') {
+          if (this.readyTimer) clearTimeout(this.readyTimer);
+          this.readyTimer = 0;
+          this.path = this.worker ? 'worker' : this.localMode ? 'main' : 'pending';
+          this.flushQueue();
+          this.reportPath();
+        } else if (msg.t === 'fallback') {
+          this.useLocalEngine(msg.reason || 'worker-fallback');
+        } else if (msg.t === 'stats') {
+          this.stats = { avgFps: msg.avgFps, minFps: msg.minFps, frames: msg.frames };
+          this.reportPath();
+        } else if (msg.t === 'idle') {
+          this.stats = this.stats ? { ...this.stats } : null;
         }
       }
 
-      dispose() {}
+      useLocalEngine(reason) {
+        if (this.disposed) return;
+        if (this.localMode) {
+          this.path = 'none';
+          this.reportPath();
+          return;
+        }
+        this.localMode = true;
+        if (this.readyTimer) { clearTimeout(this.readyTimer); this.readyTimer = 0; }
+        if (this.worker) {
+          try { this.worker.terminate(); } catch (err) { /* noop */ }
+          this.worker = null;
+        }
+        if (this.canvas && this.canvas.parentNode) this.canvas.parentNode.removeChild(this.canvas);
+        if (!this.host) return;
+        const canvas = document.createElement('canvas');
+        canvas.style.cssText = 'display:block;width:100%;height:100%;pointer-events:none';
+        this.host.appendChild(canvas);
+        this.canvas = canvas;
+        // In-process engine keeps the identical code path; its messages feed this bridge.
+        const localEnv = {
+          performance: window.performance,
+          setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+          clearTimeout: (id) => window.clearTimeout(id),
+          requestAnimationFrame: (fn) => window.requestAnimationFrame(fn),
+          cancelAnimationFrame: (id) => window.cancelAnimationFrame(id),
+          postMessage: (msg) => this.onWorkerMessage(msg),
+        };
+        this.engine = createAuraEngine(localEnv, ENGINE_CFG);
+        this.engine.handle({
+          t: 'init',
+          canvas,
+          w: this.viewW,
+          h: this.viewH,
+          settings: this.settings,
+          isDark: true,
+        });
+        this.flushQueue();
+        this.reportPath();
+      }
+
+      flushQueue() {
+        const pending = this.queue;
+        this.queue = [];
+        for (const msg of pending) this.post(msg, true);
+      }
+
+      post(msg, force) {
+        if (this.disposed) return;
+        if (this.worker && this.path === 'worker') {
+          try {
+            this.worker.postMessage(msg);
+            return;
+          } catch (err) {
+            this.useLocalEngine('post-failed');
+          }
+        }
+        if (this.engine) {
+          this.engine.handle(msg);
+          return;
+        }
+        if (!force) {
+          if (msg.t === 'settings') this.settings = msg.settings;
+          if (msg.t === 'resize') { this.viewW = msg.w; this.viewH = msg.h; }
+          this.queue.push(msg);
+          if (this.queue.length > 24) this.queue.shift();
+        }
+      }
+
+      resize() {
+        if (this.disposed) return;
+        this.viewW = window.innerWidth || 1440;
+        this.viewH = window.innerHeight || 900;
+        this.post({ t: 'resize', w: this.viewW, h: this.viewH });
+      }
+
+      setSettings(settings) {
+        this.settings = settings;
+        this.post({ t: 'settings', settings });
+      }
+
+      teardown() {
+        if (this.readyTimer) clearTimeout(this.readyTimer);
+        this.readyTimer = 0;
+        if (this.worker) {
+          try { this.worker.terminate(); } catch (err) { /* noop */ }
+          this.worker = null;
+        }
+        if (this.engine) {
+          this.engine.handle({ t: 'dispose' });
+          this.engine = null;
+        }
+        if (this.canvas && this.canvas.parentNode) this.canvas.parentNode.removeChild(this.canvas);
+        this.canvas = null;
+        this.host = null;
+        this.queue = [];
+        this.stats = null;
+        this.localMode = false;
+        this.path = 'pending';
+      }
+
+      // Overlay unmount releases GPU/worker resources but keeps the bridge reusable,
+      // because a slot re-render can mount the overlay again on the same instance.
+      detach() {
+        if (this.disposed) return;
+        this.teardown();
+      }
+
+      dispose() {
+        if (this.disposed) return;
+        this.disposed = true;
+        this.teardown();
+        if (this.workerObjectUrl) {
+          try { URL.revokeObjectURL(this.workerObjectUrl); } catch (err) { /* noop */ }
+          this.workerObjectUrl = null;
+        }
+        this.statsListeners.clear();
+      }
     }
 
     // -------------------------------------------------------------------------
-    // Shared Aura State Machine & Animation Controller
+    // Main-thread controller: DOM signals, session/voice detection, event emitter
     // -------------------------------------------------------------------------
     class AuraController {
-      constructor(settingsStore) {
+      constructor(settingsStore, bridge) {
         this.settingsStore = settingsStore;
         this.settings = settingsStore.get();
-        this.solidRgb = parseHexRgb(this.settings.solidColor);
-
+        this.bridge = bridge;
         this.sound = new SoundEngine(CHIME_WAV_BASE64);
-        this.canvas = null;
-        this.renderer = null;
-        this.rafId = null;
-        this.lastTs = 0;
-        this.timeSec = 0;
-        this.rotPhase = 0;
-        this.justStartedPhase = false;
-        this.lastVoiceSampleAt = 0;
 
-        // Viewport cache updated on resize (zero DOM layout reads during rAF)
-        this.viewW = typeof window !== 'undefined' ? window.innerWidth || 1280 : 1280;
-        this.viewH = typeof window !== 'undefined' ? window.innerHeight || 800 : 800;
-
-        // Visual animation state
-        this.phase = 'idle'; // 'idle' | 'expanding' | 'active' | 'retracting' | 'fading'
-        this.linearProgress = 0;
-        this.ambientFade = 0;
-        this.voiceMix = 0;
-        this.voiceLevel = 0;
-        this.voiceBins = new Float32Array(VOICE_BINS);
-        this.rawVoiceBins = new Float32Array(VOICE_BINS);
-        this.pulses = [];
-        this.isDark = true;
-
-        // Live preview timer for Settings adjustments
-        this.settingsPreviewUntil = 0;
-        this.previewDemoUntil = 0;
-
-        // Anchor coordinates
-        this.origin = { x: this.viewW * 0.72, y: this.viewH - 72 };
+        this.active = false;
         this.originKind = 'send';
+        this.origin = { x: 1440 * 0.72, y: 900 - 72 };
+
         this.lastSendAnchor = null;
         this.lastVoiceAnchor = null;
+        this.hoverSendAnchor = null;
+        this.hoverVoiceAnchor = null;
+        this.hoverAnchorAt = 0;
 
-        // Runtime session & voice signals
         this.mainSessionId = null;
         this.hasSeenSession = false;
         this.globalMainRunning = false;
         this.probeStates = new Map();
         this.prevMainSessionId = null;
-        this.prevEffectiveBusy = false;
         this.optimisticUntil = 0;
         this.optimisticSessionId = null;
         this.sendClickLatchUntil = 0;
@@ -1414,170 +1940,94 @@ window.__ModuleLoader__.load({
         this.pendingVoiceClickAnchor = null;
         this.pendingVoiceClickAt = 0;
 
+        this.statsPushTimer = 0;
+        this.lastVoiceSampleAt = 0;
+        this.rawBins = new Float32Array(VOICE_BINS);
+        this.demoUntil = 0;
+        this.demoAnchor = null;
+        this.isDark = true;
         this.disposed = false;
-        this.boundLoop = this.loop.bind(this);
-        this.onContextLost = null;
 
-        this.unsubSettings = settingsStore.subscribe((next) => {
-          this.applySettings(next);
-        });
+        this.unsubSettings = settingsStore.subscribe((next) => this.applySettings(next));
       }
 
       applySettings(next) {
         this.settings = next;
-        this.solidRgb = parseHexRgb(next.solidColor);
-
-        const busy = this.getEffectiveSessionBusy();
-        const shouldBeActive =
-          (busy && next.triggerOnSend) ||
-          (this.voiceActive && next.triggerOnVoice) ||
-          performance.now() < this.settingsPreviewUntil ||
-          performance.now() < this.previewDemoUntil;
-
-        if (!shouldBeActive && (this.phase === 'expanding' || this.phase === 'active')) {
-          this.beginRetract(this.originKind);
-        } else if (this.needsFrame()) {
-          this.startLoop();
-        }
+        this.bridge.setSettings(next);
+        this.reconcileState();
       }
 
-      // Show a brief live border preview when user adjusts sliders/colors in Settings while idle or retracting
-      pulseSettingsBorderPreview() {
-        const now = performance.now();
-        this.settingsPreviewUntil = now + 2600;
-        if (this.phase === 'idle' || this.phase === 'fading' || this.phase === 'retracting') {
-          this.phase = 'active';
-          this.linearProgress = 1;
-          this.ambientFade = Math.max(this.ambientFade, 0.25);
-          this.justStartedPhase = true;
-        }
-        this.startLoop();
+      attachHost(host) {
+        this.bridge.attach(host);
+        this.bridge.post({ t: 'theme', isDark: this.isDark !== false });
       }
 
-      // Trigger a full end-to-end demo (expand -> hold marquee 1.8s -> reverse retract to preview button)
-      runDemoPreview(anchorPoint) {
-        const now = performance.now();
-        this.settingsPreviewUntil = 0;
-        this.previewDemoUntil = now + EXPAND_DURATION_MS + 1800;
-        const pt = anchorPoint || { x: this.viewW * 0.5, y: this.viewH * 0.72 };
-        if (this.settings.soundEnabled) {
-          this.sound.play();
-        }
-        this.originKind = 'demo';
-        this.demoAnchor = { x: pt.x, y: pt.y };
-        this.origin = { x: pt.x, y: pt.y };
-        this.linearProgress = 0;
-        this.phase = 'expanding';
-        this.ambientFade = 1;
-        this.justStartedPhase = true;
-        this.startLoop();
-      }
-
-      replaceCanvasFor2D(oldCanvas) {
-        if (!oldCanvas || !oldCanvas.parentNode) return oldCanvas;
-        const fresh = document.createElement('canvas');
-        fresh.style.cssText = oldCanvas.style.cssText;
-        oldCanvas.parentNode.replaceChild(fresh, oldCanvas);
-        this.canvas = fresh;
-        return fresh;
-      }
-
-      attachCanvas(canvas) {
-        if (this.canvas === canvas) return;
-        this.detachCanvas();
-        this.canvas = canvas;
-        if (!canvas) return;
-        try {
-          this.renderer = new WebGLRenderer(canvas);
-          this.onContextLost = (e) => {
-            e.preventDefault();
-            if (this.canvas !== canvas || this.disposed) return;
-            if (this.renderer) this.renderer.dispose();
-            canvas.removeEventListener('webglcontextlost', this.onContextLost, false);
-            this.onContextLost = null;
-            const fresh = this.replaceCanvasFor2D(canvas);
-            this.renderer = new Canvas2DRenderer(fresh);
-            this.syncCanvasSize();
-          };
-          canvas.addEventListener('webglcontextlost', this.onContextLost, false);
-        } catch {
-          const fresh = this.replaceCanvasFor2D(canvas);
-          this.renderer = new Canvas2DRenderer(fresh);
-        }
-        this.syncCanvasSize();
-        if (this.needsFrame()) this.startLoop();
-      }
-
-      detachCanvas() {
-        this.stopLoop();
-        if (this.canvas && this.onContextLost) {
-          this.canvas.removeEventListener('webglcontextlost', this.onContextLost, false);
-          this.onContextLost = null;
-        }
-        if (this.renderer) {
-          this.renderer.dispose();
-          this.renderer = null;
-        }
-        this.canvas = null;
+      detachHost() {
+        this.bridge.detach();
       }
 
       syncCanvasSize() {
-        if (typeof window !== 'undefined') {
-          this.viewW = window.innerWidth || 1280;
-          this.viewH = window.innerHeight || 800;
-        }
-        if (this.renderer) {
-          this.renderer.resize(this.viewW, this.viewH);
-        }
+        this.bridge.resize();
         if (!this.lastSendAnchor) {
-          this.lastSendAnchor = { x: this.viewW * 0.72, y: this.viewH - 72 };
+          this.lastSendAnchor = { x: window.innerWidth * 0.72, y: window.innerHeight - 72 };
         }
         if (!this.lastVoiceAnchor) {
-          this.lastVoiceAnchor = { x: this.viewW * 0.68, y: this.viewH - 72 };
+          this.lastVoiceAnchor = { x: window.innerWidth * 0.68, y: window.innerHeight - 72 };
         }
       }
 
       setThemeDark(isDark) {
         this.isDark = Boolean(isDark);
+        this.bridge.post({ t: 'theme', isDark: this.isDark });
+      }
+
+      // ---- anchors -----------------------------------------------------------
+      captureAnchors() {
+        const now = performance.now();
+        if (now - this.hoverAnchorAt < 600) return;
+        const card = findPrimaryComposerCard();
+        if (!card) return;
+        const primary = findPrimaryActionButton(card);
+        if (primary) {
+          const rect = primary.getBoundingClientRect();
+          if (isVisibleRect(rect)) this.hoverSendAnchor = rectCenter(rect);
+        }
+        const voice = findVoiceButtonInCard(card);
+        if (voice) {
+          const rect = voice.getBoundingClientRect();
+          if (isVisibleRect(rect)) this.hoverVoiceAnchor = rectCenter(rect);
+        }
+        this.hoverAnchorAt = now;
       }
 
       resolveAnchor(kind) {
-        const w = this.viewW;
-        const h = this.viewH;
-        const card = findPrimaryComposerCard();
+        const w = window.innerWidth || 1440;
+        const h = window.innerHeight || 900;
+        const fresh = performance.now() - this.hoverAnchorAt < 2500;
 
         if (kind === 'voice') {
           if (this.pendingVoiceClickAnchor && performance.now() - this.pendingVoiceClickAt < 650) {
             this.lastVoiceAnchor = { ...this.pendingVoiceClickAnchor };
             return this.lastVoiceAnchor;
           }
-          const el = findVoiceButtonInCard(card);
-          if (el) {
-            const r = el.getBoundingClientRect();
-            if (isVisibleRect(r)) {
-              const pt = rectCenter(r);
-              this.lastVoiceAnchor = pt;
-              return pt;
-            }
+          if (fresh && this.hoverVoiceAnchor) {
+            this.lastVoiceAnchor = { ...this.hoverVoiceAnchor };
+            return this.lastVoiceAnchor;
           }
           if (this.lastVoiceAnchor) return this.lastVoiceAnchor;
           if (this.lastSendAnchor) return { x: Math.max(24, this.lastSendAnchor.x - 42), y: this.lastSendAnchor.y };
           return { x: w * 0.68, y: h - 72 };
         }
 
-        const primaryBtn = findPrimaryActionButton(card);
-        if (primaryBtn) {
-          const r = primaryBtn.getBoundingClientRect();
-          if (isVisibleRect(r)) {
-            const pt = rectCenter(r);
-            this.lastSendAnchor = pt;
-            return pt;
-          }
+        if (fresh && this.hoverSendAnchor) {
+          this.lastSendAnchor = { ...this.hoverSendAnchor };
+          return this.lastSendAnchor;
         }
         if (this.lastSendAnchor) return this.lastSendAnchor;
         return { x: w * 0.72, y: h - 72 };
       }
 
+      // ---- session & voice ---------------------------------------------------
       getEffectiveSessionBusy() {
         if (this.mainSessionId && this.probeStates.has(this.mainSessionId)) {
           const st = this.probeStates.get(this.mainSessionId);
@@ -1588,17 +2038,8 @@ window.__ModuleLoader__.load({
 
       isWithinOptimisticWindow(now) {
         if (now >= this.optimisticUntil) return false;
-        if (this.optimisticSessionId && this.mainSessionId && this.optimisticSessionId !== this.mainSessionId) {
-          return false;
-        }
+        if (this.optimisticSessionId && this.mainSessionId && this.optimisticSessionId !== this.mainSessionId) return false;
         return true;
-      }
-
-      spawnPulse(pt) {
-        const now = performance.now();
-        const { maxDist } = computeFarthestCorner(pt, this.viewW, this.viewH);
-        this.pulses.push({ x: pt.x, y: pt.y, maxDist, startTime: now, duration: PULSE_DURATION_MS, progress: 0 });
-        if (this.pulses.length > 2) this.pulses.shift();
       }
 
       triggerShockwave(kind, explicitPoint, fromClick) {
@@ -1606,63 +2047,53 @@ window.__ModuleLoader__.load({
         if (kind === 'voice' && !this.settings.triggerOnVoice) return;
 
         const now = performance.now();
-        this.settingsPreviewUntil = 0;
-        this.previewDemoUntil = 0;
         const pt = explicitPoint ? { x: explicitPoint.x, y: explicitPoint.y } : this.resolveAnchor(kind);
         if (kind === 'send') {
           this.lastSendAnchor = { ...pt };
           this.optimisticUntil = now + OPTIMISTIC_WINDOW_MS;
           this.optimisticSessionId = this.mainSessionId;
-          if (fromClick) {
-            this.sendClickLatchUntil = now + OPTIMISTIC_WINDOW_MS + 600;
-          }
+          if (fromClick) this.sendClickLatchUntil = now + OPTIMISTIC_WINDOW_MS + 600;
         } else {
           this.lastVoiceAnchor = { ...pt };
         }
 
-        if (this.settings.soundEnabled) {
-          this.sound.play();
-        }
-
-        if (this.phase === 'active') {
-          this.originKind = kind;
-          this.origin = { ...pt };
-          this.spawnPulse(pt);
-          this.ambientFade = 1;
-          this.startLoop();
-          return;
-        }
+        if (this.settings.soundEnabled) this.sound.play();
 
         this.originKind = kind;
         this.origin = { ...pt };
-        if (this.phase === 'idle' || this.phase === 'fading') {
-          this.linearProgress = 0;
-          this.justStartedPhase = true;
-        }
-        this.phase = 'expanding';
-        this.ambientFade = 1;
-        this.startLoop();
+        this.bridge.post({ t: 'trigger', origin: pt, kind });
+        this.active = true;
       }
 
-      beginRetract(kind) {
-        if (this.phase === 'idle' || this.phase === 'retracting' || this.phase === 'fading') return;
-        const targetKind = kind || this.originKind || 'send';
-        this.originKind = targetKind;
-        if (targetKind === 'demo' && this.demoAnchor) {
-          this.origin = { ...this.demoAnchor };
-        } else {
-          // Measure anchor once at retraction start (plus one deferred frame correction) instead of every rAF frame
-          this.origin = { ...this.resolveAnchor(targetKind) };
-          requestAnimationFrame(() => {
-            if (!this.disposed && this.phase === 'retracting' && this.originKind === targetKind) {
-              this.origin = { ...this.resolveAnchor(targetKind) };
-            }
-          });
-        }
-        this.ambientFade = Math.max(this.ambientFade, 0.85);
-        this.phase = 'retracting';
-        this.justStartedPhase = true;
-        this.startLoop();
+      release(kind) {
+        if (!this.active) return;
+        this.active = false;
+        const target = kind || this.originKind || 'send';
+        this.bridge.post({ t: 'release', origin: { ...this.resolveAnchor(target) }, kind: target });
+      }
+
+      showInstant(kind) {
+        const pt = this.resolveAnchor(kind);
+        this.originKind = kind;
+        this.origin = { ...pt };
+        this.bridge.post({ t: 'instant', origin: pt, kind });
+        this.active = true;
+      }
+
+      pulseSettingsBorderPreview() {
+        this.bridge.post({ t: 'preview', ms: 2600 });
+      }
+
+      runDemoPreview(anchorPoint) {
+        const pt = anchorPoint || { x: window.innerWidth * 0.5, y: window.innerHeight * 0.72 };
+        const holdMs = 1800;
+        this.demoUntil = performance.now() + EXPAND_DURATION_MS + holdMs + RETRACT_DURATION_MS;
+        this.demoAnchor = { x: pt.x, y: pt.y };
+        if (this.settings.soundEnabled) this.sound.play();
+        this.bridge.post({ t: 'demo', origin: this.demoAnchor, holdMs });
+        this.active = true;
+        this.originKind = 'demo';
+        this.origin = { ...this.demoAnchor };
       }
 
       updateGlobalSessionState(mainSessionId, running) {
@@ -1673,29 +2104,16 @@ window.__ModuleLoader__.load({
         this.globalMainRunning = Boolean(running);
         this.prevMainSessionId = mainSessionId;
 
-        if (isInitialMount) {
-          this.syncVoiceActivityFromDom(true);
-          const busy = this.getEffectiveSessionBusy();
-          this.prevEffectiveBusy = busy;
-          const allowShow = (busy && this.settings.triggerOnSend) || (this.voiceActive && this.settings.triggerOnVoice);
-          if (allowShow) {
-            this.originKind = this.voiceActive && !busy ? 'voice' : 'send';
-            this.phase = 'active';
-            this.linearProgress = 1;
-            this.ambientFade = 0.05;
-            this.startLoop();
-          }
-          return;
-        }
-
         if (sessionSwitched) {
           this.optimisticUntil = 0;
           this.optimisticSessionId = null;
           this.sendClickLatchUntil = 0;
-          this.reconcileAfterSessionSwitch();
-          return;
+          this.syncVoiceActivityFromDom(true);
+          if (this.active) {
+            this.active = false;
+            this.bridge.post({ t: 'release', origin: { ...this.origin } });
+          }
         }
-
         this.reconcileState();
       }
 
@@ -1718,9 +2136,7 @@ window.__ModuleLoader__.load({
 
           if (enteredSending || pendingIncreased || startedRunning) {
             if (now < this.sendClickLatchUntil) {
-              if (pendingIncreased || startedRunning) {
-                this.sendClickLatchUntil = 0;
-              }
+              if (pendingIncreased || startedRunning) this.sendClickLatchUntil = 0;
             } else if (this.settings.triggerOnSend) {
               this.triggerShockwave('send', null, false);
             }
@@ -1736,65 +2152,33 @@ window.__ModuleLoader__.load({
         this.reconcileState();
       }
 
-      reconcileAfterSessionSwitch() {
-        this.syncVoiceActivityFromDom(true);
-        const busy = this.getEffectiveSessionBusy();
-        const shouldShow = (busy && this.settings.triggerOnSend) || (this.voiceActive && this.settings.triggerOnVoice);
-        this.prevEffectiveBusy = busy;
-        if (shouldShow) {
-          this.originKind = busy ? 'send' : 'voice';
-          this.phase = 'active';
-          this.linearProgress = 1;
-          this.ambientFade = Math.max(this.ambientFade, 0.05);
-          this.startLoop();
-        } else if (this.phase !== 'idle') {
-          this.phase = 'fading';
-          this.pulses.length = 0;
-          this.startLoop();
-        }
-      }
-
       reconcileState() {
         const now = performance.now();
         const busy = this.getEffectiveSessionBusy();
-        const wasBusy = this.prevEffectiveBusy;
-        this.prevEffectiveBusy = busy;
-
-        if (busy) {
-          this.optimisticUntil = 0;
-        }
-
-        if (!wasBusy && busy && this.settings.triggerOnSend && (this.phase === 'idle' || this.phase === 'fading') && this.mainSessionId) {
-          if (now - this.lastUserGestureAt < 2000 && now >= this.sendClickLatchUntil) {
-            this.triggerShockwave('send', null, false);
-          } else {
-            this.originKind = 'send';
-            this.phase = 'active';
-            this.linearProgress = 1;
-            this.ambientFade = Math.max(this.ambientFade, 0.05);
-            this.startLoop();
-          }
-          return;
-        }
+        if (busy) this.optimisticUntil = 0;
 
         const wantTask = busy && this.settings.triggerOnSend;
         const wantVoice = this.voiceActive && this.settings.triggerOnVoice;
-        const wantPreview = now < this.settingsPreviewUntil || now < this.previewDemoUntil;
-        const stillNeeded = wantTask || wantVoice || wantPreview || (this.settings.triggerOnSend && this.isWithinOptimisticWindow(now));
+        const inOptimistic = this.settings.triggerOnSend && this.isWithinOptimisticWindow(now);
+        const inDemo = now < (this.demoUntil || 0);
 
-        if (!stillNeeded && (this.phase === 'expanding' || this.phase === 'active')) {
-          this.beginRetract(this.originKind === 'voice' && !wasBusy ? 'voice' : 'send');
+        if (wantTask || wantVoice || inOptimistic || inDemo) {
+          if (!this.active && (wantTask || wantVoice)) this.showInstant(wantTask ? 'send' : 'voice');
+          return;
         }
+        if (this.active) this.release(this.originKind === 'demo' ? 'send' : this.originKind);
       }
 
       handleDocumentPointerDown() {
         this.lastUserGestureAt = performance.now();
         this.sound.unlock();
+        this.captureAnchors();
       }
 
       handleDocumentKeyDown() {
         this.lastUserGestureAt = performance.now();
         this.sound.unlock();
+        this.captureAnchors();
       }
 
       handleDocumentClick(event) {
@@ -1830,9 +2214,7 @@ window.__ModuleLoader__.load({
           if (isStopIconButton(btn)) return;
           if (!this.settings.triggerOnSend) return;
           const rect = btn.getBoundingClientRect();
-          if (isVisibleRect(rect)) {
-            this.triggerShockwave('send', rectCenter(rect), true);
-          }
+          if (isVisibleRect(rect)) this.triggerShockwave('send', rectCenter(rect), true);
           return;
         }
 
@@ -1858,223 +2240,50 @@ window.__ModuleLoader__.load({
         const nextActive = nextPhase === 'requesting' || nextPhase === 'recording' || nextPhase === 'transcribing';
         this.voiceActive = nextActive;
 
-        if (silent) return;
+        this.bridge.post({ t: 'voice', active: nextActive, level: 0, bins: null });
 
+        if (silent) return;
         if (!prevActive && nextActive) {
-          if (this.settings.triggerOnVoice) {
-            this.triggerShockwave('voice', null, false);
-          }
+          if (this.settings.triggerOnVoice) this.triggerShockwave('voice', null, false);
           return;
         }
-
         if (prevActive && !nextActive) {
           const now = performance.now();
           const busy = this.settings.triggerOnSend && (this.getEffectiveSessionBusy() || this.isWithinOptimisticWindow(now));
-          if (!busy) {
-            this.beginRetract('voice');
-          } else {
-            this.originKind = 'send';
-            this.startLoop();
-          }
+          if (!busy && this.active) this.release('voice');
         }
       }
 
-      needsFrame() {
-        return (
-          this.phase !== 'idle' ||
-          this.ambientFade > 0.002 ||
-          this.voiceMix > 0.002 ||
-          this.pulses.length > 0
-        );
+      heartbeat() {
+        if (this.disposed) return;
+        const now = performance.now();
+        if (!this.active && now >= (this.demoUntil || 0)) return;
+        this.reconcileState();
       }
 
-      startLoop() {
-        if (this.disposed || this.rafId !== null || !this.renderer) return;
-        this.lastTs = performance.now();
-        this.rafId = requestAnimationFrame(this.boundLoop);
-      }
-
-      stopLoop() {
-        if (this.rafId !== null) {
-          cancelAnimationFrame(this.rafId);
-          this.rafId = null;
+      // Called while voice is recording, from a 20 Hz main-thread sampler
+      sampleVoice() {
+        if (!this.voiceActive) return;
+        if (this.voicePhase !== 'recording') {
+          this.bridge.post({ t: 'voice', active: true, level: 0, bins: null });
+          return;
         }
-      }
-
-      loop(now) {
-        this.rafId = null;
-        if (this.disposed || !this.renderer) return;
-
-        // Ignore click-frame layout spike on the very first animation tick for ultra-smooth launch
-        let dtMs = Math.max(0, now - this.lastTs);
-        if (this.justStartedPhase) {
-          this.justStartedPhase = false;
-          dtMs = Math.min(dtMs, 16.67);
-        } else {
-          dtMs = Math.min(33.33, dtMs);
-        }
-        const dt = dtMs / 1000;
-        this.lastTs = now;
-        this.timeSec += dt;
-
-        // Smooth integrated clockwise rotation phase (zero jump when user drags speed slider; 0 = completely static)
-        const rotSpeed = this.settings.rotationSpeed;
-        if (rotSpeed > 0.001) {
-          this.rotPhase = (this.rotPhase + dt * rotSpeed * 0.24) % 1.0;
-        }
-
-        const w = this.viewW;
-        const h = this.viewH;
-        this.renderer.resize(w, h);
-
-        const wantTask = this.settings.triggerOnSend && (this.getEffectiveSessionBusy() || this.isWithinOptimisticWindow(now));
-        const wantVoice = this.settings.triggerOnVoice && this.voiceActive;
-
-        // Expire Settings border preview or demo preview cleanly
-        if (this.settingsPreviewUntil > 0 && now >= this.settingsPreviewUntil) {
-          this.settingsPreviewUntil = 0;
-          if (!wantTask && !wantVoice && now >= this.previewDemoUntil && this.phase === 'active') {
-            this.phase = 'fading';
-          }
-        }
-        if (this.previewDemoUntil > 0 && now >= this.previewDemoUntil) {
-          this.previewDemoUntil = 0;
-          if (!wantTask && !wantVoice && now >= this.settingsPreviewUntil && (this.phase === 'expanding' || this.phase === 'active')) {
-            this.beginRetract('demo');
-          }
-        }
-
-        if (
-          this.optimisticUntil > 0 &&
-          now >= this.optimisticUntil &&
-          !this.getEffectiveSessionBusy() &&
-          !wantVoice &&
-          now >= this.settingsPreviewUntil &&
-          now >= this.previewDemoUntil &&
-          (this.phase === 'expanding' || this.phase === 'active')
-        ) {
-          this.optimisticUntil = 0;
-          this.sendClickLatchUntil = 0;
-          this.beginRetract(this.originKind);
-        }
-
-        let direction = 0;
-        if (this.phase === 'expanding') {
-          direction = 1;
-          this.linearProgress = Math.min(1, this.linearProgress + dtMs / EXPAND_DURATION_MS);
-          this.ambientFade = Math.min(1, this.ambientFade + dt * 5.0);
-          if (this.linearProgress >= 1) {
-            this.linearProgress = 1;
-            this.phase = 'active';
-            if (!wantTask && !wantVoice && now >= this.settingsPreviewUntil && now >= this.previewDemoUntil) {
-              this.beginRetract(this.originKind);
-            }
-          }
-        } else if (this.phase === 'active') {
-          direction = 0;
-          this.linearProgress = 1;
-          this.ambientFade = Math.min(1, this.ambientFade + dt * 3.8);
-        } else if (this.phase === 'retracting') {
-          direction = -1;
-          this.ambientFade = Math.min(1, this.ambientFade + dt * 5.0);
-          this.linearProgress = Math.max(0, this.linearProgress - dtMs / RETRACT_DURATION_MS);
-          if (this.linearProgress <= 0) {
-            this.linearProgress = 0;
-            this.phase = 'idle';
-            this.ambientFade = 0;
-          }
-        } else if (this.phase === 'fading') {
-          direction = 0;
-          this.ambientFade = Math.max(0, this.ambientFade - dt * 4.5);
-          if (this.ambientFade <= 0.002) {
-            this.ambientFade = 0;
-            this.linearProgress = 0;
-            this.phase = 'idle';
-          }
-        } else {
-          this.ambientFade = Math.max(0, this.ambientFade - dt * 4.5);
-        }
-
-        // Smooth voice-mode blend & throttled (50ms) Waveform SVG sampling
-        const targetVoiceMix = wantVoice ? 1.0 : 0.0;
-        const voiceBlendSpeed = targetVoiceMix > this.voiceMix ? 5.5 : 4.2;
-        this.voiceMix += (targetVoiceMix - this.voiceMix) * Math.min(1, dt * voiceBlendSpeed);
-        if (Math.abs(targetVoiceMix - this.voiceMix) < 0.002) this.voiceMix = targetVoiceMix;
-
-        if (wantVoice && this.voicePhase === 'recording') {
-          if (now - this.lastVoiceSampleAt >= 48) {
-            this.lastVoiceSampleAt = now;
-            this.sampledVoiceLevel = sampleVoiceWaveform(this.rawVoiceBins);
-          }
-          const targetLevel = this.sampledVoiceLevel || 0;
-          const levelRate = targetLevel > this.voiceLevel ? 14.0 : 5.5;
-          this.voiceLevel += (targetLevel - this.voiceLevel) * Math.min(1, dt * levelRate);
-          for (let i = 0; i < VOICE_BINS; i++) {
-            const target = this.rawVoiceBins[i];
-            const rate = target > this.voiceBins[i] ? 13.0 : 5.0;
-            this.voiceBins[i] += (target - this.voiceBins[i]) * Math.min(1, dt * rate);
-          }
-        } else {
-          const decay = Math.min(1, dt * 6.5);
-          this.voiceLevel += (0 - this.voiceLevel) * decay;
-          for (let i = 0; i < VOICE_BINS; i++) {
-            this.voiceBins[i] += (0 - this.voiceBins[i]) * decay;
-          }
-        }
-
-        for (let i = this.pulses.length - 1; i >= 0; i--) {
-          const pulse = this.pulses[i];
-          const t = (now - pulse.startTime) / pulse.duration;
-          if (t >= 1) {
-            this.pulses.splice(i, 1);
-          } else {
-            pulse.progress = easeOutCubic(t);
-          }
-        }
-
-        // Identical easeOutCubic for both forward and reverse: exact time-reversed playback with zero mid-flight snap
-        const easedProgress = easeOutCubic(this.linearProgress);
-        const { point: farPoint, maxDist } = computeFarthestCorner(this.origin, w, h);
-
-        this.renderer.render({
-          width: w,
-          height: h,
-          timeSec: this.timeSec,
-          rotPhase: this.rotPhase,
-          rotSpeed,
-          glowWidth: this.settings.glowWidth,
-          isSolid: this.settings.colorMode === 'solid',
-          solidHex: this.settings.solidColor,
-          solidRgb: this.solidRgb,
-          easedProgress,
-          ambientFade: this.ambientFade,
-          origin: this.origin,
-          farPoint,
-          maxDist,
-          isDark: this.isDark,
-          direction,
-          voiceMix: this.voiceMix,
-          voiceLevel: this.voiceLevel,
-          voiceBins: this.voiceBins,
-          pulses: this.pulses,
-        });
-
-        if (this.needsFrame()) {
-          this.rafId = requestAnimationFrame(this.boundLoop);
-        } else {
-          this.renderer.clear();
-        }
+        const now = performance.now();
+        if (now - this.lastVoiceSampleAt < 48) return;
+        this.lastVoiceSampleAt = now;
+        const level = sampleVoiceWaveform(this.rawBins);
+        this.bridge.post({ t: 'voice', active: true, level, bins: Array.from(this.rawBins) });
       }
 
       dispose() {
         this.disposed = true;
         if (this.unsubSettings) this.unsubSettings();
-        this.detachCanvas();
+        this.bridge.dispose();
         this.sound.dispose();
         this.probeStates.clear();
-        this.pulses.length = 0;
       }
     }
+
 
     // -------------------------------------------------------------------------
     // Settings Sidebar Navigation Icon & Settings Section UI
@@ -2135,7 +2344,8 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'theme', 'locale'],
       apply(ctx) {
         const settingsStore = new SettingsStore();
-        const controller = new AuraController(settingsStore);
+        const bridge = new AuraBridge(settingsStore);
+        const controller = new AuraController(settingsStore, bridge);
 
         // Register localized copy into Client locale service when available
         const localeSvc = typeof ctx.get === 'function' ? ctx.get('locale') : undefined;
@@ -2187,28 +2397,9 @@ window.__ModuleLoader__.load({
             });
           };
 
-          const observer = new MutationObserver((mutations) => {
-            for (const m of mutations) {
-              if (m.type === 'attributes') {
-                scheduleVoiceSync();
-                return;
-              }
-              if (m.addedNodes.length > 0 || m.removedNodes.length > 0) {
-                for (const node of m.addedNodes) {
-                  if (node.nodeType === 1 && (node.hasAttribute?.('data-voice-activity') || node.querySelector?.('[data-voice-activity]'))) {
-                    scheduleVoiceSync();
-                    return;
-                  }
-                }
-                for (const node of m.removedNodes) {
-                  if (node.nodeType === 1 && (node.hasAttribute?.('data-voice-activity') || node.querySelector?.('[data-voice-activity]'))) {
-                    scheduleVoiceSync();
-                    return;
-                  }
-                }
-              }
-            }
-          });
+          // One rAF-coalesced query per mutation batch: never walks added subtrees
+          // (that walk used to run inside DSH's own send commit).
+          const observer = new MutationObserver(() => scheduleVoiceSync());
           observer.observe(document.body, {
             childList: true,
             subtree: true,
@@ -2216,10 +2407,21 @@ window.__ModuleLoader__.load({
             attributeFilter: ['data-voice-activity'],
           });
 
+          // Speech amplitude sampling stays on the main thread (it reads the live
+          // waveform SVG) but only while voice capture is actually running.
+          const voiceSampler = setInterval(() => controller.sampleVoice(), 50);
+
+          // Slow heartbeat: the animation clock lives in the worker, but session state
+          // stays on the main thread, so expiry of the optimistic/demo window needs a
+          // cheap periodic reconcile.
+          const heartbeat = setInterval(() => controller.heartbeat(), 200);
+
           controller.syncVoiceActivityFromDom(true);
 
           return () => {
             if (voiceSyncScheduled !== null) cancelAnimationFrame(voiceSyncScheduled);
+            clearInterval(voiceSampler);
+            clearInterval(heartbeat);
             observer.disconnect();
             document.removeEventListener('pointerdown', onPointerDown, true);
             document.removeEventListener('keydown', onKeyDown, true);
@@ -2255,6 +2457,23 @@ window.__ModuleLoader__.load({
 
           const glowPct = Math.round(cfg.glowWidth * 100) + '%';
           const speedText = cfg.rotationSpeed <= 0.001 ? t('speedStatic') : cfg.rotationSpeed.toFixed(1) + 'x';
+
+          const [render, setRender] = useState(() => ({ path: bridge.path, stats: bridge.stats }));
+          useEffect(() => bridge.onStats((next) => setRender(next)), []);
+
+          const pathLabel =
+            render.path === 'worker'
+              ? t('renderWorker')
+              : render.path === 'main'
+                ? t('renderMain')
+                : render.path === 'none'
+                  ? t('renderNone')
+                  : '-';
+          const fpsText = render.stats
+            ? t('fpsLine')
+                .replace('{fps}', String(render.stats.avgFps))
+                .replace('{min}', String(render.stats.minFps))
+            : '';
 
           return h(
             'div',
@@ -2500,6 +2719,13 @@ window.__ModuleLoader__.load({
                 ),
               ),
             ),
+            h(
+              'div',
+              { className: 'sa-status', role: 'status', 'aria-live': 'polite' },
+              h('span', { className: 'sa-status-label' }, t('renderPath')),
+              h('span', { className: 'sa-status-value', 'data-path': render.path }, pathLabel),
+              fpsText ? h('span', { className: 'sa-status-fps' }, fpsText) : null,
+            ),
           );
         }
 
@@ -2570,14 +2796,16 @@ window.__ModuleLoader__.load({
             controller.updateGlobalSessionState(mainSessionId, resolvedRunning);
           }, [mainSessionId, resolvedRunning]);
 
-          const attachCanvasRef = useRef((node) => {
-            if (node) controller.attachCanvas(node);
-            else controller.detachCanvas();
-          }).current;
+          // The host is a plain div; the canvas inside it is created imperatively by
+          // the bridge so a worker transfer (or a fallback swap) never fights React.
+          const hostRef = useRef(null);
 
           useEffect(() => {
+            const host = hostRef.current;
+            if (!host) return;
+            controller.attachHost(host);
             return () => {
-              controller.detachCanvas();
+              controller.detachHost();
             };
           }, []);
 
@@ -2595,14 +2823,14 @@ window.__ModuleLoader__.load({
                   zIndex: 9990,
                   pointerEvents: 'none',
                   overflow: 'hidden',
+                  contain: 'strict',
                 },
               },
-              h('canvas', {
-                ref: attachCanvasRef,
+              h('div', {
+                ref: hostRef,
                 style: {
-                  display: 'block',
-                  width: '100%',
-                  height: '100%',
+                  position: 'absolute',
+                  inset: 0,
                   pointerEvents: 'none',
                 },
               }),

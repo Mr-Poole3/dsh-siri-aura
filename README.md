@@ -18,8 +18,24 @@ Apple Intelligence-inspired luminous aura shockwave, ambient edge marquee, and v
 - **Voice mode** — starting DSH's built-in voice input launches the effect from the **Voice button** with an extra **inner marquee rippling with live speech amplitude**, sampled from the voice waveform itself (no extra microphone permission).
 - **Bundled chime** — the audio is inlined as base64 inside the plugin, so a redistributed install plays it with no external file path.
 - **Reverse retraction** — stays active during task execution or dictation, then plays the entire animation **in reverse** along the same easing curve back into the Send button (after a task) or the Voice button (after voice).
-- **60–120 fps** — WebGL fragment shader with a ≈640k-pixel budget and hardware bilinear upscaling, zero DOM reflow inside the rAF loop, idle-time audio pre-decode, and first-frame dt clamping.
+- **Smooth by construction** — the whole effect renders on an **OffscreenCanvas worker thread**, so DSH re-rendering its React tree on the main thread can no longer stall the animation (see below).
 - **Accessibility & fallback** — the overlay is `pointer-events: none` and never blocks input; if WebGL is unavailable or the context is lost, a Canvas 2D renderer takes over with matching visuals.
+
+## Why it stays smooth
+
+The effect used to be animated from the main thread, which is exactly the thread DSH uses to commit a message: the composer flips from hero to docked mode, the transcript mounts, Markdown streaming starts. Those frames block `requestAnimationFrame`, so the shockwave stuttered at the very moment it started.
+
+The rendering path now works like this:
+
+1. The overlay canvas is handed to a **Web Worker** via `canvas.transferControlToOffscreen()`, and the worker owns the WebGL context, the animation clock and the whole state machine.
+2. The worker runs its own tick loop and derives progress from **absolute timestamps** (`(now - start) / duration`), so a stalled or throttled frame never accumulates lag, and the reverse retraction is an exact time-reversal.
+3. The main thread only sends small events (`trigger`, `pulse`, `release`, `demo`, `voice`, `settings`, `theme`, `resize`) — never per-frame state. Anchor rectangles for the Send/Voice buttons are measured on `pointerdown` *before* DSH commits, so no layout is forced inside the send frame.
+4. Voice amplitude still comes from the live waveform, sampled at 20 Hz on the main thread and streamed to the worker.
+5. If `OffscreenCanvas` or `Worker` is unavailable (or WebGL fails inside the worker), the **same engine** runs in-process through `AuraBridge`, and its measured frame rate is reported back.
+
+The GPU work is also budgeted: the shader renders into a canvas capped at ≈640k pixels and the compositor bilinearly upscales it, which keeps the per-frame fill cost low on Retina displays.
+
+The settings page reports the active path and the frame rate of the last animation, measured inside the worker (real screenshot above: `60 fps (min 57)` on a 60 Hz MacBook Pro 13" M1 display).
 
 ## Ambient edge marquee while a task runs
 
@@ -42,6 +58,7 @@ Apple Intelligence-inspired luminous aura shockwave, ambient edge marquee, and v
 | Clockwise rotation speed | `0` = completely static color; `> 0` rotates colors smoothly **clockwise** (integrated phase, no jump while dragging) |
 | Effect color | **Multicolor (rainbow)** or **Solid color** (picker + presets); the marquee and the interior aura always share the exact same color |
 | Preview effect / Reset defaults | One-click full expand → hold → reverse demo, or restore defaults |
+| Render path status | Shows the active renderer (offscreen worker or main thread) and the measured frame rate of the last animation |
 
 ## Install
 

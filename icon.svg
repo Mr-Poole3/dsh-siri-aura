@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <defs>
+    <linearGradient id="siri-aura-icon-frame" x1="7" y1="7" x2="29" y2="29" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E472DF"/>
+      <stop offset="35%" stop-color="#9B7AF5"/>
+      <stop offset="68%" stop-color="#56B8FB"/>
+      <stop offset="100%" stop-color="#F29B5E"/>
+    </linearGradient>
+    <linearGradient id="siri-aura-icon-wave" x1="12.5" y1="22.5" x2="22.5" y2="12.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E472DF"/>
+      <stop offset="55%" stop-color="#6EB2FA"/>
+      <stop offset="100%" stop-color="#F29B5E"/>
+    </linearGradient>
+  </defs>
+  <rect x="7" y="7" width="22" height="22" rx="6" stroke="url(#siri-aura-icon-frame)" stroke-width="2.2"/>
+  <path d="M12.5 22.5A10 10 0 0 1 22.5 12.5" stroke="url(#siri-aura-icon-wave)" stroke-width="1.6" stroke-linecap="round" stroke-opacity="0.72"/>
+  <path d="M17 22.5A5.5 5.5 0 0 1 22.5 17" stroke="url(#siri-aura-icon-wave)" stroke-width="1.6" stroke-linecap="round" stroke-opacity="0.92"/>
+  <circle cx="22.5" cy="22.5" r="2.1" fill="#8B7DF6"/>
+</svg>

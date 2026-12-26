@@ -1,0 +1,13 @@
+# macOS
+.DS_Store
+.AppleDouble
+
+# Dependencies & build output
+node_modules/
+*.log
+*.bak
+
+# Editor
+.vscode/
+.idea/
+*.swp

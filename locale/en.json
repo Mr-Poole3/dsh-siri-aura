@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Siri aura",
+    "description": "Adds an Apple Intelligence-inspired luminous color aura expansion and soft edge marquee to the Harness window. Sending a message or starting built-in voice input expands a full-area colored glow from the trigger button along all edges to the farthest corner, plays a bundled chime, fades the interior clear to leave a serene edge marquee while active (with an extra speech-reactive marquee during voice dictation), and plays in reverse back into the trigger button when finished. Customize sound, trigger modes, border glow width, clockwise rotation speed, and rainbow or solid color in Settings > Siri aura. Disabling the plugin removes the overlay and audio without affecting conversations.",
+    "detail": "docs/DETAIL.md"
+  }
+}

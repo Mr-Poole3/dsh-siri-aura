@@ -63,7 +63,7 @@ GPU 开销同样受控：着色器渲染到约 64 万像素的 canvas，由合�
 
 ## 安装
 
-前置要求：DSH `0.3.0-rc.5` 或更高（`engines.dsh`）。
+前置要求：DSH `0.4.0-rc.1` 或更高（`engines.dsh: ^0.4.0-rc.1`）。已在 DSH 0.4.0-rc.1 上核对：插件注册的四个槽位名（`conversation.input.overlay`、`shell.overlay`、`settings.section`、`settings.section.icon`）均未变化，v0.3.0-rc.4 与 v0.4.0-alpha.1–3 的升级指引没有任何一项涉及本插件使用的接口。
 
 ```bash
 git clone https://github.com/Mr-Poole3/dsh-siri-aura.git ~/dsh-siri-aura

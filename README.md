@@ -63,7 +63,7 @@ The settings page reports the active path and the frame rate of the last animati
 
 ## Install
 
-Requires DSH `0.3.0-rc.5` or newer (`engines.dsh`).
+Requires DSH `0.4.0-rc.1` or newer (`engines.dsh: ^0.4.0-rc.1`). Verified on DSH 0.4.0-rc.1: the four slot names it registers (`conversation.input.overlay`, `shell.overlay`, `settings.section`, `settings.section.icon`) are unchanged, and none of the v0.3.0-rc.4 / v0.4.0-alpha.1–3 upgrade-guide items touch a surface this plugin uses.
 
 ```bash
 git clone https://github.com/Mr-Poole3/dsh-siri-aura.git ~/dsh-siri-aura

@@ -18,8 +18,11 @@ window.__ModuleLoader__.load({
     const SOUND_DEBOUNCE_MS = 180;
     const VOICE_BINS = 16;
     const ZERO_VOICE_BINS = new Array(VOICE_BINS).fill(0);
-    // Cap internal WebGL render buffer to ~640k pixels for silky 60-120fps on 4K/Retina displays
-    const MAX_GL_PIXELS = 640000;
+    // Render-buffer budget: native device pixels, clamped to a floor/ceiling instead of one
+    // hardcoded 640k cap. A fixed cap under-sampled 2K/4K Windows windows, so the 1px rim
+    // fell below one buffer pixel and sparkled frame to frame on high-refresh displays.
+    const MAX_GL_PIXELS = 2400000;
+    const MIN_GL_PIXELS = 900000;
 
     const DEFAULT_SETTINGS = Object.freeze({
       soundEnabled: true,
@@ -1021,6 +1024,9 @@ window.__ModuleLoader__.load({
       void main() {
         vec2 uv = gl_FragCoord.xy / max(uPixelRes, vec2(1.0));
         vec2 p = vec2(uv.x * uRes.x, (1.0 - uv.y) * uRes.y);
+        // Buffer pixels per CSS pixel: any feature thinner than ~1 buffer pixel would
+        // alias once the render target is upscaled to the window.
+        float pxScale = max(uPixelRes.x / max(uRes.x, 1.0), 0.001);
 
         float cornerR = clamp(min(uRes.x, uRes.y) * 0.018, 8.0, 14.0);
         float sd = sdWindow(p, uRes, cornerR);
@@ -1081,7 +1087,9 @@ window.__ModuleLoader__.load({
         float baseHaloWidth = mix(17.5, 20.5, uIsDark) * gw * (breathe + voiceAmp * 0.26) + edgeCrest * 16.0;
         float totalHaloWidth = max(4.0, baseHaloWidth * voiceReach);
 
-        float rimThickness = max(1.1, (2.4 * (0.55 + gw * 0.45)) + edgeCrest * 2.0 + voiceAmp * 1.35);
+        // Floor the rim at ~1.25 buffer pixels so a downscaled target cannot make it sparkle.
+        float rimThickness = max(1.25 / pxScale,
+          max(1.1, (2.4 * (0.55 + gw * 0.45)) + edgeCrest * 2.0 + voiceAmp * 1.35));
         float outerRim = exp(-edgeDist / rimThickness);
         float innerHalo = exp(-edgeDist / totalHaloWidth);
 
@@ -1160,6 +1168,7 @@ window.__ModuleLoader__.load({
       const VERT = CFG.VERT;
       const FRAG = CFG.FRAG;
       const MAX_PIX = CFG.MAX_GL_PIXELS;
+      const MIN_PIX = CFG.MIN_GL_PIXELS || 640000;
       const EXPAND = CFG.EXPAND_MS;
       const RETRACT = CFG.RETRACT_MS;
       const PULSE_MS = CFG.PULSE_MS;
@@ -1204,6 +1213,7 @@ window.__ModuleLoader__.load({
         vbo: null,
         w: 1440,
         h: 900,
+        dpr: 1,
         phase: 'idle',
         linear: 0,
         phaseStart: 0,
@@ -1259,7 +1269,9 @@ window.__ModuleLoader__.load({
           stencil: false,
           premultipliedAlpha: true,
           powerPreference: 'high-performance',
-          desynchronized: true,
+          // Was `true`: the low-latency present path can tear/flicker an animated
+          // full-window overlay on Windows; it only bought a few ms of latency.
+          desynchronized: false,
         };
         const gl = canvas.getContext('webgl2', attrs) || canvas.getContext('webgl', attrs);
         if (!gl) return false;
@@ -1334,7 +1346,11 @@ window.__ModuleLoader__.load({
       function sizeCanvas() {
         if (!S.canvas) return;
         const area = Math.max(1, S.w * S.h);
-        const scale = Math.min(1, Math.sqrt(MAX_PIX / area));
+        // Budget follows the display instead of a fixed pixel count: CSS area scaled by
+        // the device pixel ratio, clamped between MIN_PIX and MAX_PIX.
+        const dpr = clamp(S.dpr || 1, 1, 2);
+        const budget = clamp(area * dpr * dpr, MIN_PIX, MAX_PIX);
+        const scale = Math.min(1, Math.sqrt(budget / area));
         const pw = Math.max(1, Math.round(S.w * scale));
         const ph = Math.max(1, Math.round(S.h * scale));
         if (S.canvas.width !== pw || S.canvas.height !== ph) {
@@ -1581,6 +1597,7 @@ window.__ModuleLoader__.load({
             S.canvas = msg.canvas || null;
             S.w = Math.max(1, msg.w || 1440);
             S.h = Math.max(1, msg.h || 900);
+            if (typeof msg.dpr === 'number' && msg.dpr > 0) S.dpr = msg.dpr;
             if (msg.settings) {
               S.settings = msg.settings;
               S.solidRgb = parseHex(msg.settings.solidColor);
@@ -1601,6 +1618,7 @@ window.__ModuleLoader__.load({
             if (Number.isFinite(msg.w) && Number.isFinite(msg.h)) {
               S.w = Math.max(1, msg.w);
               S.h = Math.max(1, msg.h);
+              if (typeof msg.dpr === 'number' && msg.dpr > 0) S.dpr = msg.dpr;
               sizeCanvas();
             }
             break;
@@ -1677,6 +1695,7 @@ window.__ModuleLoader__.load({
       VERT: VERT_SRC,
       FRAG: FRAG_SRC,
       MAX_GL_PIXELS,
+      MIN_GL_PIXELS,
       EXPAND_MS: EXPAND_DURATION_MS,
       RETRACT_MS: RETRACT_DURATION_MS,
       PULSE_MS: PULSE_DURATION_MS,
@@ -1761,6 +1780,7 @@ window.__ModuleLoader__.load({
               canvas: offscreen,
               w: this.viewW,
               h: this.viewH,
+              dpr: window.devicePixelRatio || 1,
               settings: this.settings,
               isDark: true,
             }, [offscreen]);
@@ -1830,6 +1850,7 @@ window.__ModuleLoader__.load({
           canvas,
           w: this.viewW,
           h: this.viewH,
+          dpr: window.devicePixelRatio || 1,
           settings: this.settings,
           isDark: true,
         });
@@ -1874,7 +1895,7 @@ window.__ModuleLoader__.load({
         if (this.disposed) return;
         this.viewW = window.innerWidth || 1440;
         this.viewH = window.innerHeight || 900;
-        this.post({ t: 'resize', w: this.viewW, h: this.viewH });
+        this.post({ t: 'resize', w: this.viewW, h: this.viewH, dpr: window.devicePixelRatio || 1 });
       }
 
       setSettings(settings) {

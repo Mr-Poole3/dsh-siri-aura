@@ -34,7 +34,7 @@ The rendering path now works like this:
 4. Voice amplitude still comes from the live waveform, sampled at 20 Hz on the main thread and streamed to the worker.
 5. If `OffscreenCanvas` or `Worker` is unavailable (or WebGL fails inside the worker), the **same engine** runs in-process through `AuraBridge`, and its measured frame rate is reported back.
 
-The GPU work is also budgeted: the shader renders into a canvas capped at ≈640k pixels and the compositor bilinearly upscales it, which keeps the per-frame fill cost low on Retina displays.
+The GPU work is budgeted to the actual display instead of a fixed pixel count: the render target is sized from the CSS window area multiplied by `devicePixelRatio`, clamped between 900k and 2.4M pixels, so a 1080p window renders at native resolution. Thin details are protected in the shader too — the perimeter rim is held to a minimum of 1.25 *buffer* pixels — and that is what stopped the edge band from sparkling frame to frame on high-refresh (240Hz+) Windows displays, where a fixed 640k cap had left the 1px rim well below one buffer pixel. The overlay also renders through the compositor's normal synchronized path (`desynchronized: false`), so it cannot tear on Windows; the compositor only bilinearly upscales when the window exceeds the ceiling.
 
 The settings page reports the active path and the frame rate of the last animation, measured inside the worker (real screenshot above: `60 fps (min 57)` on a 60 Hz MacBook Pro 13" M1 display).
 
